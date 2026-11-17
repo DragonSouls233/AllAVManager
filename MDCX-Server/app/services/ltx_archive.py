@@ -416,6 +416,66 @@ def local_jav_id_map(codes: set[str]) -> dict[str, int]:
     return out
 
 
+def sync_jav_ltx_subtitles() -> int:
+    """把 ltx.db 里有字幕链接的 LTX 番号，映射到 jav.db 对应影片 ``has_subtitle=1``。
+
+    目的：LTX 影片的「字幕」是线上可下载的 SRT 直链（``ltx_items.subtitle_url``），
+    云端可访问、**不依赖本地 NAS 媒体盘**。对于服务器当前访问不到 NAS（X:/Y:/Z: 掉线）
+    的情况，扫描器按「本地 SRT 文件」判定的 ``has_subtitle`` 恒为 0，封面不显示字幕徽标。
+    此处把「线上有字幕」也折算成 ``has_subtitle=1``，让 JAV 有码 LTX 影片库封面统一显示
+    『字幕』徽标（与筛选 TAB、列表接口共用该字段，前端零改动）。
+
+    范围：仅更新 ``is_hd_uncensored=1`` 的影片，不误伤普通 JAV；只增不减、幂等。
+    """
+    init_db()
+    try:
+        c = _conn()
+        try:
+            rows = c.execute(
+                "SELECT code_norm FROM ltx_items "
+                "WHERE subtitle_url IS NOT NULL AND subtitle_url<>''"
+            ).fetchall()
+        finally:
+            c.close()
+    except Exception:
+        logger.warning("[ltx] 读 ltx 字幕列表失败", exc_info=True)
+        return 0
+    codes = [str(r[0]).upper() for r in rows if r[0]]
+    if not codes:
+        return 0
+    jp = _jav_db_path()
+    if not jp:
+        return 0
+    updated = 0
+    try:
+        import sqlite3 as _sq
+
+        con = _sq.connect(str(jp), timeout=60)
+        try:
+            con.execute("PRAGMA busy_timeout=60000")
+            batch = 400
+            for i in range(0, len(codes), batch):
+                chunk = codes[i : i + batch]
+                ph = ",".join("?" * len(chunk))
+                cur = con.execute(
+                    "UPDATE movies SET has_subtitle=1 "
+                    "WHERE COALESCE(is_hd_uncensored,0)=1 "
+                    "AND (has_subtitle IS NULL OR has_subtitle=0) "
+                    "AND UPPER(code) IN (%s)" % ph,
+                    chunk,
+                )
+                updated += cur.rowcount
+            con.commit()
+        finally:
+            con.close()
+    except Exception:
+        logger.warning("[ltx] 映射 jav 字幕标记失败", exc_info=True)
+        return 0
+    if updated:
+        logger.info("[ltx] 已将 %d 部线上有字幕的 LTX 影片标记为 has_subtitle=1", updated)
+    return updated
+
+
 _STATUS_FILE = "_sync_status.json"
 
 

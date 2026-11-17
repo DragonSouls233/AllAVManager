@@ -3698,7 +3698,7 @@ async def javdb_top250_cover(url: str = Query(..., description="spfcas 原始封
 #   covers/<CODE>.jpg : 封面图片（后台下载）
 # 抓取走内置代理（服务器直连外网受限），由每日定时任务 / 页面按钮触发。
 # ============================================================
-_LTX_REMOTE_URL = "https://ltx.libray.workers.dev/api/items"
+_LTX_REMOTE_URL = "https://ltxlib.dpdns.org/api/items"
 
 # 429 = Cloudflare 侧限流；5xx = 对端临时故障。都属于「等一会儿再来就好」，
 # 一次就放弃会让整天没有快照（2026-11-09 / 11-10 的每日任务就是这么废掉的）。
@@ -3734,88 +3734,42 @@ def _fetch_ltx_catalog_sync(
 ) -> dict:
     """同步抓取线上 LTX 库（走内置代理；服务器直连外网受限，必须带代理）。
 
-    ``attempts`` 次尝试，中间按 ``backoff`` 递增等待（并尊重 Retry-After）。
-    只对 429/5xx/网络异常重试 —— 其他 4xx 立刻抛错，重试没有意义。
+    2026-11-16：站点迁到 ``https://ltxlib.dpdns.org`` 并升级为「ECDH 会话协商 +
+    AES-GCM 响应加密 + Turnstile 人机验证」。抓取逻辑统一收敛到
+    ``app.services.ltx_remote.LtxClient``（加密会话、分页拉全量、解密）。
+
+    ``attempts`` 次整体重试；验证类错误（LtxAuthError）不重试、直接抛给上层，
+    让前端状态条提示用户去『凭证设置』更新 ltx_pass。
     """
-    import time
+    import time as _time
 
-    import requests
-
+    from app.services.ltx_remote import LtxAuthError, LtxClient
     from app.services.proxy_manager import get_effective_proxy_url
 
     attempts = max(1, int(attempts or 1))
     proxy = get_effective_proxy_url(url=_LTX_REMOTE_URL)
-    proxies = {"http": proxy, "https": proxy} if proxy else None
     cookie = _ltx_sync_cookie()
-    headers = {
-        "Accept": "application/json, */*",
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-    }
     if cookie:
-        headers["Cookie"] = cookie
         # 只记有哪些 cookie 名，绝不打印凭证值
-        logger.info("[ltx] 已注入验证 cookie: %s",
-                    [part.split("=", 1)[0].strip() for part in cookie.split(";")])
-    wait = 0.0
-    last_err = ""
+        logger.info(
+            "[ltx] 已注入验证 cookie: %s",
+            [part.split("=", 1)[0].strip() for part in cookie.split(";") if part.strip()],
+        )
+    last_err: str = ""
     for i in range(attempts):
         if i:
+            wait = float(backoff[min(i - 1, len(backoff) - 1)])
             logger.warning("[ltx] 抓取重试 %d/%d（%.0fs 后）: %s", i + 1, attempts, wait, last_err)
-            time.sleep(wait)
-        sess = requests.Session()
-        sess.trust_env = False
+            _time.sleep(wait)
+        client = LtxClient(cookie, proxy, timeout=max(15, int(per_timeout or 25)))
         try:
-            r = sess.get(
-                _LTX_REMOTE_URL,
-                timeout=per_timeout,
-                verify=False,
-                proxies=proxies,
-                headers=headers,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                if not isinstance(data.get("items"), list):
-                    raise RuntimeError("远程返回缺少 items 数组")
-                return data
-            if r.status_code == 403:
-                # 验证类失败：重试无意义（不会因重试消失），立即清晰报错。
-                # 2026-11-12：带上凭证到期信息并指向页面自助入口 —— 每日 08:10
-                # 的定时任务失败时，用户看状态条就知道该去哪更新，不必回控制台。
-                from app.services import ltx_archive as _arch
-
-                ci = _arch.credential_info()
-                if cookie and ci.get("expired"):
-                    raise RuntimeError(
-                        "HTTP 403：LTX 验证凭证已于 %s 过期；"
-                        "请在「JAV · LTX 库」页点『凭证设置』重新粘贴 Cookie"
-                        % ci.get("expires_at", "（未知）")
-                    )
-                if cookie:
-                    raise RuntimeError(
-                        "HTTP 403：已注入验证 cookie 仍被拦截（凭证失效 / 验证升级）；"
-                        "请在「JAV · LTX 库」页点『凭证设置』重新粘贴 Cookie"
-                    )
-                raise RuntimeError(
-                    "HTTP 403：源站需要人机验证凭证；请在「JAV · LTX 库」页点"
-                    "『凭证设置』粘贴 ltx_pass Cookie"
-                )
-            if r.status_code in _LTX_RETRY_STATUS:
-                last_err = "HTTP %s（%s）" % (
-                    r.status_code,
-                    "远程限流" if r.status_code == 429 else "对端临时故障",
-                )
-                wait = _ltx_retry_after(r) or float(backoff[min(i, len(backoff) - 1)])
-                continue
-            raise RuntimeError("HTTP %s: %s" % (r.status_code, (r.text or "")[:120]))
-        except (requests.Timeout, requests.ConnectionError) as e:
-            last_err = "%s: %s" % (type(e).__name__, str(e)[:150])
-            wait = float(backoff[min(i, len(backoff) - 1)])
-            continue
+            return client.fetch_catalog()
+        except LtxAuthError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_err = "%s: %s" % (type(e).__name__, str(e)[:180])
         finally:
-            sess.close()
+            client.close()
     raise RuntimeError(last_err or "抓取失败")
 
 
@@ -3838,6 +3792,14 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
     n = ltx_archive.upsert_items(data["items"], data.get("updated_at"))
     ltx_archive.save_avatars(data.get("avatars") or {})
     started = ltx_archive.start_download()
+    # 2026-11-13：线上有字幕链接的 LTX 影片 → jav 库 has_subtitle=1，
+    # 使 LTX 影片库封面统一显示字幕徽标（与本地 SRT 判定共用该字段，前端零改动）。
+    # 云端字幕链接不依赖 NAS 媒体盘，NAS 掉线时也能正确标记。
+    subtitles_marked = 0
+    try:
+        subtitles_marked = ltx_archive.sync_jav_ltx_subtitles()
+    except Exception:
+        logger.warning("[ltx] 标记 LTX 字幕失败", exc_info=True)
     st = ltx_archive.record_sync_result(
         True, 200, n, len(data.get("items") or []), attempts, ""
     )
@@ -3848,6 +3810,7 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
         "saved_at": meta.get("saved_at"),
         "synced_at": st.get("at"),
         "covers_started": started,
+        "subtitles_marked": subtitles_marked,
         "dir": str(ltx_archive.archive_dir()),
     }
 

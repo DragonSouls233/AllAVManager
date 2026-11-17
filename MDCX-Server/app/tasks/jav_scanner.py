@@ -407,6 +407,11 @@ class JavScanner(BaseScanner):
                 if m.code
             }
             fp_link_updates: list[tuple[int, str, int]] = []
+            # 🔴 2026-11-17：存量路径重定位（文件搬移/换盘后自愈）。
+            # relocate_seen 去重：每 code 一轮只重定位一次；已被 LTX 升级接管的也进
+            # 此集合，避免同 id 再被重定位块重复 UPDATE。
+            relocate_seen: set[str] = set()
+            _relocated_ids: set[int] = set()
             walk_entries = await asyncio.to_thread(iter_media_entries, media_dir)
             pending_movies: list[JavMovie] = []
             for root, dirs, files in walk_entries:
@@ -483,6 +488,7 @@ class JavScanner(BaseScanner):
                                 # 已被 LTX 升级接管的行不再走旧的「补空 file_path」，
                                 # 防止普通版路径反向覆盖刚升级的 LTX 路径。
                                 fp_missing_by_code.pop(code, None)
+                                relocate_seen.add(code)
                                 result["movies_ltx_upgraded"] += 1
                                 logger.info(
                                     "[jav] LTX 优先升级: %s | %s -> %s",
@@ -491,6 +497,52 @@ class JavScanner(BaseScanner):
                                     _new_path,
                                 )
 
+                        # ── 存量路径重定位（2026-11-17）────────────────────────
+                        # 文件被搬移/换盘（如 X:\LTX\<演员> 并入 W:\经典名录\<演员>）后，
+                        # 存量 file_path 仍指向旧位置 ⇒ 播放打不开。这里在「本次扫到的
+                        # 路径 ≠ 存量路径」且「旧文件在磁盘上确实不存在」时，把 file_path
+                        # 改写成本次扫到的新路径，播放即可自愈。
+                        # 安全护栏：
+                        #   ① 仅真实存量行（id 非空）；② 旧盘根须可达——否则 NAS 掉线时
+                        #      exists() 全 False 会误判成「搬走」而乱改；③ 每 code 一轮只
+                        #      处理一次（relocate_seen）；④ 已被 LTX 升级接管的跳过。
+                        # LTX 优先：新文件是 LTX ⇒ 并入 ltx_updates（同时置三个标记）；
+                        # 否则只改路径+大小，绝不把已有 LTX 标记降级。
+                        _ri, _rold, _ = existing_rows.get(code, (None, None, False))
+                        if (
+                            _ri is not None
+                            and _rold
+                            and code not in relocate_seen
+                            and str(file_path) != _rold
+                        ):
+                            _old_missing = False
+                            try:
+                                _anchor = Path(_rold).anchor  # 如 "X:\"
+                                if _anchor and Path(_anchor).exists():
+                                    _old_missing = not Path(_rold).exists()
+                            except Exception:
+                                _old_missing = False  # 判不了就当没搬，避免误改
+                            if _old_missing:
+                                relocate_seen.add(code)
+                                _rsize = _file_size(file_path) or 0
+                                if file_is_ltx:
+                                    ltx_updates.append(
+                                        (_ri, code, _rold, str(file_path), _rsize)
+                                    )
+                                    logger.info(
+                                        "[jav] 路径重定位(LTX): %s | %s -> %s",
+                                        code, _rold, str(file_path),
+                                    )
+                                else:
+                                    fp_link_updates.append(
+                                        (_ri, str(file_path), _rsize)
+                                    )
+                                    logger.info(
+                                        "[jav] 路径重定位: %s | %s -> %s",
+                                        code, _rold, str(file_path),
+                                    )
+                                _relocated_ids.add(_ri)
+                                fp_missing_by_code.pop(code, None)
                         # 🔴 存量补 file_path（2026-10-13）：见 fp_missing_by_code 注释。
                         # pop ⇒ 同番号多文件（分卷/副本）只链第一个，避免互相覆盖。
                         if code in fp_missing_by_code:
@@ -788,6 +840,11 @@ class JavScanner(BaseScanner):
                     )
                 except Exception as e:
                     logger.warning("[jav] 存量补 file_path 失败: %s", e)
+            if _relocated_ids:
+                logger.info(
+                    "[jav] 存量路径重定位: %d 部（旧路径已失效，已指向新路径）",
+                    len(_relocated_ids),
+                )
         finally:
             await session.close()
 

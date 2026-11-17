@@ -137,7 +137,7 @@
           到期后按下面步骤重新取一次，粘贴保存即可，<b>无需重启服务</b>：
         </p>
         <ol>
-          <li>在浏览器打开 <b>https://ltx.libray.workers.dev/</b> 并通过验证，能看到影片列表；</li>
+          <li>在浏览器打开 <b>https://ltxlib.dpdns.org/</b> 并通过验证，能看到影片列表；</li>
           <li>按 <b>F12</b> → <b>Network</b> → 刷新 → 点 <code>/api/items</code> 请求；</li>
           <li>在 <b>Request Headers</b> 里复制整行 <code>Cookie:</code> 后面的内容（形如 <code>ltx_c=...; ltx_pass=...</code>）。</li>
         </ol>

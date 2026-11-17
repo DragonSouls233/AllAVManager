@@ -627,7 +627,7 @@ export const routes = [
         meta: { title: 'JAV · LTX 影片库' }
       },
       {
-        // 2026-11-06：LTX 补全对比——拉线上 ltx.libray.workers.dev 片单，与本地高清无码
+        // 2026-11-16：LTX 补全对比——拉线上 https://ltxlib.dpdns.org 片单（加密会话），与本地高清无码
         // 番号做差，按演员分组，一键复制缺失下载链接（ed2k/磁力）。
         path: 'jav/ltx-gap',
         name: 'JavLtxGap',
