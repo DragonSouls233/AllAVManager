@@ -80,6 +80,11 @@ SCRAPE_PROXY_DOMAINS = [
     #    超时失败（日志里一堆 "ei.phncdn.com ... 重试失败，降级 httpx 再试"）。
     #    2026-10-15 实测：批量刮削封面下载全 WARNING，加此条后改走代理。
     "phncdn.com",
+    # 🔴 2026-11-18 LTX 线上库（站点 11-16 迁到 ltxlib.dpdns.org）。
+    #    必须进白名单：内置 Xray 是 mode="domain"，不在此清单的域名走直连，
+    #    而服务器直连外网被墙 → 握手/分页全 ReadTimeout（11-18 定时任务连败 8 次）。
+    #    11-16~11-17 偶能成功是网络偶通，不可靠。
+    "ltxlib.dpdns.org",
     "google.com",  # 用于测速与出口 IP 检查
     "generate_204",
     # 🔴 磁力搜索源（wants_resources / aggregate_searcher 的 sukebei 源）：

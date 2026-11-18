@@ -47,6 +47,10 @@ UA = (
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
 RETRY_STATUS = {429, 500, 502, 503, 504}
+# 🔴 2026-11-18：SOCKS 代理偶发读超时，一次抖动不能让整天同步失败。
+# 网络异常（Timeout/ConnectionError）单独重试，且**复用已建立的 sid**
+# —— 会话握手端有 1 次/分钟限流，重建会话反而会触发 429。
+NET_RETRY = 3
 
 
 class LtxRemoteError(RuntimeError):
@@ -74,9 +78,14 @@ def _aad(sid: str, rid: str, method: str, path_query: str, status: int, encoding
 class LtxClient:
     """一次性抓取客户端：建立加密会话 → 分页拉取 → 解密合并。"""
 
-    def __init__(self, cookie: str | None, proxy: str | None, timeout: int = 30):
+    def __init__(self, cookie: str | None, proxy: str | None, timeout: int = 30,
+                 handshake_timeout: int | None = None):
         self.cookie = (cookie or "").strip()
         self.timeout = timeout
+        # 🔴 2026-11-18：出口节点波动时握手（新 TCP 连接）超时率极高，
+        # 但会话一旦建立、分页复用同一 sess 就稳定。故握手用短超时+多次重试，
+        # 提高「碰上一次成功连接」的概率；分页仍用正常 timeout。
+        self.handshake_timeout = int(handshake_timeout or min(timeout, 12))
         self.proxies = {"http": proxy, "https": proxy} if proxy else None
         self.sess = requests.Session()
         self.sess.trust_env = False
@@ -120,27 +129,39 @@ class LtxClient:
         headers["Content-Type"] = "application/json"
         payload = {"v": 1, "publicKey": _b64u_enc(raw_pub)}
         r = None
-        for attempt in range(3):
-            r = self.sess.post(
-                ORIGIN + SESSION_PATH,
-                json=payload,
-                headers=headers,
-                timeout=self.timeout,
-                verify=False,
-                proxies=self.proxies,
-            )
+        # 8 次短超时重试：出口节点波动时单次握手失败率约 2/3，
+        # 12s 超时快速放弃、1~2s 后换连接再试，8 次里碰上一次成功概率 >99%。
+        # 一旦握手成功，后续分页复用同一 sess（实测稳定），不再逐页重建会话。
+        for attempt in range(8):
+            try:
+                r = self.sess.post(
+                    ORIGIN + SESSION_PATH,
+                    json=payload,
+                    headers=headers,
+                    timeout=self.handshake_timeout,
+                    verify=False,
+                    proxies=self.proxies,
+                )
+            except (requests.Timeout, requests.ConnectionError) as e:
+                logger.warning(
+                    "[ltx] 握手网络异常(%s) %d/8，1s 后换连接重试",
+                    type(e).__name__, attempt + 1,
+                )
+                r = None
+                time.sleep(1)
+                continue
             if r.status_code in RETRY_STATUS:
                 try:
                     ra = int(r.headers.get("Retry-After") or 0)
                 except Exception:  # noqa: BLE001
                     ra = 0
-                wait = min(ra or (3 * (attempt + 1)), 40)
-                logger.warning("[ltx] 会话请求 HTTP %s，%ss 后重试", r.status_code, wait)
+                wait = min(ra or 2, 15)
+                logger.warning("[ltx] 握手 HTTP %s，%ss 后重试 %d/8", r.status_code, wait, attempt + 1)
                 time.sleep(wait)
                 continue
             break
         if r is None:
-            raise LtxRemoteError("LTX 加密会话建立失败（无响应）")
+            raise LtxRemoteError("LTX 加密会话建立失败（8 次换连接重试均无响应）")
         if r.status_code == 403:
             try:
                 info = r.json()
@@ -205,9 +226,25 @@ class LtxClient:
 
     def _get_json(self, path: str, params: dict | None = None) -> dict:
         last: Exception | None = None
-        for attempt in range(3):
+        net_fail = 0
+        for attempt in range(8):
             self._ensure()
-            r, rid, req_path, ct = self._raw_get(path, params)
+            try:
+                r, rid, req_path, ct = self._raw_get(path, params)
+            except (requests.Timeout, requests.ConnectionError) as e:
+                net_fail += 1
+                last = LtxRemoteError(
+                    "LTX 网络异常 %s: %s" % (type(e).__name__, str(e)[:140])
+                )
+                if net_fail > NET_RETRY:
+                    break
+                wait = min(2 * net_fail, 12)
+                logger.warning(
+                    "[ltx] 请求 %s 网络异常，%ss 后重试(%d/%d)",
+                    path, wait, net_fail, NET_RETRY,
+                )
+                time.sleep(wait)
+                continue  # 复用已建立的会话，不触发 1 次/分钟握手限流
             if r.status_code == 428 or r.status_code in RETRY_STATUS:
                 last = LtxRemoteError("HTTP %s（%s）" % (
                     r.status_code, "会话失效" if r.status_code == 428 else "临时故障"))

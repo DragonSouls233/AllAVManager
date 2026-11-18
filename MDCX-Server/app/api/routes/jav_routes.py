@@ -3729,7 +3729,7 @@ def _ltx_sync_cookie() -> str | None:
 
 def _fetch_ltx_catalog_sync(
     attempts: int = 1,
-    per_timeout: int = 25,
+    per_timeout: int = 60,
     backoff: tuple = (5, 15),
 ) -> dict:
     """同步抓取线上 LTX 库（走内置代理；服务器直连外网受限，必须带代理）。
@@ -3761,7 +3761,7 @@ def _fetch_ltx_catalog_sync(
             wait = float(backoff[min(i - 1, len(backoff) - 1)])
             logger.warning("[ltx] 抓取重试 %d/%d（%.0fs 后）: %s", i + 1, attempts, wait, last_err)
             _time.sleep(wait)
-        client = LtxClient(cookie, proxy, timeout=max(15, int(per_timeout or 25)))
+        client = LtxClient(cookie, proxy, timeout=max(15, int(per_timeout or 60)))
         try:
             return client.fetch_catalog()
         except LtxAuthError:
