@@ -14,8 +14,8 @@
     <!-- 主图区 -->
     <div class="immerse-stage" @click="onStageClick">
       <el-image
-        v-if="current?.cover_url"
-        :src="current.cover_url"
+        v-if="current"
+        :src="resolveCoverSrc(current, module)"
         fit="contain"
         class="immerse-cover"
         :preview-src-list="[]"
@@ -68,6 +68,7 @@ import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getMovies } from '@/api'
+import { resolveCoverSrc } from '@/utils/media'
 
 const router = useRouter()
 const route = useRoute()

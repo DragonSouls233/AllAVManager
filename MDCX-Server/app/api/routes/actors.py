@@ -179,9 +179,37 @@ class ActorMovieResponse(BaseModel):
     #:    「主演/共演」中的后者 ⇒ 全部错显「共演」。判定规则与
     #:    jav_routes.get_actor_movies 一致（标题含演员任一名变体）。
     is_starring: bool = False
+    #: 版本标记（2026-11-30）：演员作品列表原先只返回 id/code/title/封面，
+    #: 前端 movieBadges() 拿到的 is_chinese/is_uncensored 全是 undefined
+    #: ⇒ 所有作品都不显示版本角标，用户分不清 LTX 高清无码 / 无码中文 / 中文 / 外挂字幕。
+    #: 各模块模型字段不一致（has_subtitle / is_hd_uncensored 仅 jav 有），
+    #: 取值一律 getattr 兜底 None，非 jav 模块不受影响。
+    is_4k: Optional[bool] = None
+    is_leak: Optional[bool] = None
+    is_chinese: Optional[bool] = None
+    is_uncensored: Optional[bool] = None
+    is_hd_uncensored: Optional[bool] = None
+    has_subtitle: Optional[bool] = None
 
     class Config:
         from_attributes = True
+
+
+def _movie_badge_flags(m) -> dict:
+    """演员作品角标所需字段（跨模块安全取值）。
+
+    各模块 movie 模型字段不一致：is_hd_uncensored / has_subtitle 只有 jav 模型有，
+    非 jav 模块一律返回 None，前端 getMovieVersionBadges 自然跳过。
+    """
+    g = lambda name: getattr(m, name, None)  # noqa: E731
+    return dict(
+        is_4k=g("is_4k"),
+        is_leak=g("is_leak"),
+        is_chinese=g("is_chinese"),
+        is_uncensored=g("is_uncensored"),
+        is_hd_uncensored=g("is_hd_uncensored"),
+        has_subtitle=g("has_subtitle"),
+    )
 
 
 class ActorTagResponse(BaseModel):
@@ -770,6 +798,7 @@ async def get_actor_movies(
                 cover_url=getattr(m, "cover_url", None),
                 module_type=module,
                 is_starring=_is_starring(m),
+                **_movie_badge_flags(m),
             ))
 
         total = int(total or 0)
@@ -837,6 +866,8 @@ async def get_actor_timeline(
                     ActorMovieResponse(
                         id=m.id, code=m.code, title=m.title,
                         release_date=m.release_date, cover_url=m.cover_url,
+                        module_type=module,
+                        **_movie_badge_flags(m),
                     )
                     for m in ms
                 ],
@@ -850,6 +881,7 @@ async def get_actor_timeline(
                     id=m.id, code=m.code, title=m.title,
                     release_date=m.release_date, cover_url=m.cover_url,
                     module_type=module,
+                    **_movie_badge_flags(m),
                 )
                 for m in unknown_year_movies
             ],

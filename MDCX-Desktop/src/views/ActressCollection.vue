@@ -45,7 +45,7 @@
       <div v-for="a in actresses" :key="a.name" class="actress-card" :class="{ favorite: a.favorite }">
         <!-- 头像 -->
         <div class="actress-avatar">
-          <el-avatar :size="80" :src="a.avatar_url || a.cover_url" shape="square">
+          <el-avatar :size="80" :src="resolveAnyImageUrl(a.avatar_url || a.cover_url)" shape="square">
             {{ a.name.slice(0, 1) }}
           </el-avatar>
         </div>
@@ -119,6 +119,7 @@ import {
   setActressFavorite,
   setActressTier,
 } from '@/api/actresses'
+import { resolveAnyImageUrl } from '@/utils/media'
 
 const actresses = ref([])
 const loading = ref(false)

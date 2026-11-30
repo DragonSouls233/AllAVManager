@@ -782,7 +782,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=config.app_name,
         description="龙魂视频管理系统 - 视频元数据刮削与管理平台",
-        version="0.1.0",
+        version="3.0.0",
         lifespan=lifespan,
         docs_url="/api/docs",
         redoc_url="/api/redoc",

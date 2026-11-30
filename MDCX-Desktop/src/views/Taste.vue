@@ -48,7 +48,7 @@
         <div v-loading="recLoading" class="card-grid">
           <div v-for="item in recommends" :key="item.module + item.id" class="movie-card-item">
             <div class="cover" @click="goDetail(item)">
-              <el-image v-if="item.cover_url" :src="item.cover_url" fit="cover" class="cover-img">
+              <el-image v-if="item.cover_url || item.id" :src="resolveCoverSrc(item, item.module)" fit="cover" class="cover-img">
                 <template #error><div class="no-cover">无封面</div></template>
               </el-image>
               <div v-else class="no-cover">无封面</div>
@@ -74,6 +74,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { Refresh } from '@element-plus/icons-vue'
 import { getTasteProfile, getTasteRecommend } from '@/api'
+import { resolveCoverSrc } from '@/utils/media'
 
 const router = useRouter()
 const currentModule = ref('all')

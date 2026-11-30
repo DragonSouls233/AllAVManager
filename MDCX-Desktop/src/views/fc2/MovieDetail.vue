@@ -66,7 +66,7 @@
                 class="chip chip-actor"
                 @click="goActor(a.id)"
               >
-                <img v-if="a.avatar_url" :src="a.avatar_url" class="chip-avatar" />
+                <img v-if="a.avatar_url" :src="resolveAnyImageUrl(a.avatar_url)" class="chip-avatar" />
                 {{ a.name }}
               </span>
             </div>
@@ -209,6 +209,7 @@ import {
   getRelatedMovies, getMovieActors, getFc2Previews, fc2FaceCrop,
   getFc2CoverUrl
 } from '@/api/fc2'
+import { resolveAnyImageUrl } from '@/utils/media'
 
 const route = useRoute()
 const router = useRouter()
@@ -369,9 +370,10 @@ const goFilteredList = (key, value) => {
 }
 
 const getRelatedCover = (m) => {
-  if (m?.cover_url) return m.cover_url
-  if (m?.local_cover_path) return m.local_cover_path
-  return getFc2CoverUrl(m.id)
+  // 🔴 2026-11-30：cover_url 可能是外链或 Windows 绝对路径，直接当 <img src> 会裂；
+  // 有 id 一律走模块封面代理端点（与主封面同一套），兜底才用原始字段。
+  if (m?.id) return getFc2CoverUrl(m.id)
+  return resolveAnyImageUrl(m?.cover_url || m?.local_cover_path)
 }
 
 const fmtDuration = (d) => {

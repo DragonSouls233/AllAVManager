@@ -68,9 +68,9 @@
         <el-table-column label="封面" width="80">
           <template #default="{ row }">
             <el-image
-              v-if="row.cover_url"
-              :src="row.cover_url"
-              :preview-src="row.cover_url"
+              v-if="row.cover_url || row.id"
+              :src="resolveCoverSrc(row, row.module || 'jav')"
+              :preview-src="resolveCoverSrc(row, row.module || 'jav')"
               fit="cover"
               style="width: 50px; height: 70px; border-radius: 4px"
               preview-teleported
@@ -121,6 +121,7 @@ import { View, Hide, StarFilled, CircleCheck, Refresh } from '@element-plus/icon
 import {
   getViewStatusStats, listMoviesByViewStatus, setMovieViewStatus, batchSetViewStatus
 } from '@/api'
+import { resolveCoverSrc } from '@/utils/media'
 
 const stats = reactive({ browsed: 0, watched: 0, wanted: 0, unmarked: 0 })
 const currentStatus = ref('wanted')

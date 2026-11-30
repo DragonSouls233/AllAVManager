@@ -343,6 +343,21 @@ watch(
   }
 )
 
+// 外挂字幕：播放器创建后父组件才异步拿到字幕列表，故监听 URL 变化动态加载，
+// 不重建播放器（否则会打断播放/断点续播）。
+watch(
+  () => props.subtitleUrl,
+  (url) => {
+    if (!art || !url) return
+    art.subtitle = {
+      url,
+      type: props.subtitleType || 'srt',
+      encoding: 'utf-8',
+      style: { color: '#fff' },
+    }
+  }
+)
+
 // v3.5: 监听音轨/画质列表变化，更新设置菜单
 watch(
   [() => props.audioTracks, () => props.qualities],

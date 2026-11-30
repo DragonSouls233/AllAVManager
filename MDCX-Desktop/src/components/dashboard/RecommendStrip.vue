@@ -42,9 +42,12 @@ const items = ref([])
 const loading = ref(true)
 
 function coverOf(item) {
-  if (item.cover_url) return item.cover_url
-  // 推荐接口自带 module_type 时直接用；缺省按 jav 处理
-  return getMovieCoverUrl({ ...item, module_type: item.module_type || item.module || 'jav' })
+  // 🔴 2026-11-30：同 ContinueWatching —— 推荐结果里的 cover_url 可能是
+  //   外部直链（防盗链）或 Windows 绝对路径（E:\...\poster.jpg），
+  //   直接当 <img src> 一定裂图。一律走模块封面代理端点。
+  const mod = item.module_type || item.module || 'jav'
+  if (item.id) return getMovieCoverUrl({ id: item.id, module_type: mod, code: item.code })
+  return defaultCover(item.code || '')
 }
 
 function onCoverError(event, item) {

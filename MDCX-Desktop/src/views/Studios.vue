@@ -115,8 +115,8 @@
         <h4 class="recent-title">最近 10 部作品</h4>
         <div class="recent-movies">
           <div v-for="m in recentMovies" :key="m.id" class="recent-item">
-            <div class="recent-cover" v-if="m.cover_url">
-              <img :src="m.cover_url" :alt="m.title" @error="onCoverError" />
+            <div class="recent-cover" v-if="m.cover_url || m.id">
+              <img :src="resolveCoverSrc(m, 'jav')" :alt="m.title" @error="onCoverError" />
             </div>
             <div class="recent-cover placeholder" v-else>
               <el-icon><Film /></el-icon>
@@ -142,6 +142,7 @@ import {
   getStudios, getStudio, createStudio, updateStudio, deleteStudio,
   syncStudiosFromMovies
 } from '@/api'
+import { resolveCoverSrc } from '@/utils/media'
 
 const loading = ref(false)
 const saving = ref(false)

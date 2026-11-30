@@ -73,9 +73,21 @@ def credential_path() -> Path:
 
 
 def _clean_cookie(raw: str) -> str:
-    """清洗从 DevTools 直接复制的 Cookie（可能带 ``Cookie:`` 前缀、引号、换行）。"""
+    """清洗从 DevTools 直接复制的 Cookie（可能带 ``Cookie:`` 前缀、引号、换行）。
+
+    2026-11-23：手工粘贴常把 cookie 之间的分号误写成空格（如
+    ``ltx_c=xxx ltx_pass=yyy``），而下游 ``_seed_cookies`` 按分号切分——
+    整串会被当成一个 ltx_c，导致「Cookie 里没有 ltx_pass」。这里统一规范化
+    为 ``k=v; k=v``。ltx_pass / ltx_c / cf_clearance 的值均不含空白，安全。
+    纯值（无 ``=``）原样保留，交给 ``_wrap_cookie`` 包装。
+    """
     s = re.sub(r"^\s*cookie\s*:\s*", "", str(raw or "").strip(), flags=re.I)
-    return " ".join(s.splitlines()).strip().strip('"').strip()
+    s = " ".join(s.splitlines()).strip().strip('"').strip()
+    parts = [p.strip() for p in re.split(r"[;\s]+", s) if p.strip()]
+    kv = [p for p in parts if "=" in p]
+    if kv:
+        s = "; ".join(kv)
+    return s
 
 
 def _wrap_cookie(v: str, legacy: bool = False) -> str:

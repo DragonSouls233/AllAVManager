@@ -84,8 +84,14 @@ function pct(p) {
 }
 
 function coverOf(item) {
-  if (item.cover_url) return item.cover_url
-  return getMovieCoverUrl(item)
+  // 🔴 2026-11-30：绝不能直接返回 item.cover_url。
+  //   线上 jav.db 里 cover_url 有两种形态：66% 是外部图床/站点直链（防盗链、被墙），
+  //   34% 是 Windows 绝对路径（E:\MDCX-Server\data\movies\jav\XXX\poster.jpg）。
+  //   后者塞进 <img src> 会被浏览器当成 e: 协议 → 必然裂图，这就是「首页很多封面看不到」。
+  //   统一走模块封面代理端点：后端本地缓存优先、缺图再回源外链。
+  const mod = item.module_type || item.module || 'jav'
+  if (item.id) return getMovieCoverUrl({ id: item.id, module_type: mod, code: item.code })
+  return defaultCover(item.code || '')
 }
 
 function onCoverError(event, item) {

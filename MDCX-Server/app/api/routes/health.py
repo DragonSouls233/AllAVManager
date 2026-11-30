@@ -21,19 +21,29 @@ from app.config.manager import get_config, PROJECT_ROOT
 router = APIRouter()
 
 _VERSION_CACHE: dict | None = None
+_VERSION_MTIME: float = 0.0
 _ENGINE_LOCK_CACHE: dict | None = None
 
 
 def _load_version() -> dict:
-    """读取 VERSION.json（带缓存，避免每次请求都读文件）"""
-    global _VERSION_CACHE
-    if _VERSION_CACHE is not None:
-        return _VERSION_CACHE
+    """读取 VERSION.json（带缓存，按 mtime 失效）。
+
+    2026-11-30：原先只缓存一次，改 VERSION.json 必须重启进程才能生效。
+    现在比对 mtime，文件一改下次请求就刷新 —— 发布新版本不用再重启。
+    """
+    global _VERSION_CACHE, _VERSION_MTIME
     vpath = PROJECT_ROOT / "VERSION.json"
+    try:
+        mtime = vpath.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    if _VERSION_CACHE is not None and mtime == _VERSION_MTIME:
+        return _VERSION_CACHE
     try:
         _VERSION_CACHE = json.loads(vpath.read_text(encoding="utf-8"))
     except Exception:
         _VERSION_CACHE = {"version": "unknown", "patch_level": "unknown"}
+    _VERSION_MTIME = mtime
     return _VERSION_CACHE
 
 

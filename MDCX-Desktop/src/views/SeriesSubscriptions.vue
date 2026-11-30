@@ -191,7 +191,7 @@
         <div v-if="newMovies.length" class="new-movie-list">
           <div v-for="m in newMovies" :key="m.id" class="new-movie-item" @click="goToMovie(m.id)">
             <div class="new-movie-cover">
-              <img v-if="m.cover_url" :src="m.cover_url" :alt="m.code" />
+              <img v-if="m.cover_url || m.id" :src="resolveCoverSrc(m, 'jav')" :alt="m.code" />
               <div v-else class="cover-fallback">
                 <el-icon><Picture /></el-icon>
               </div>
@@ -223,6 +223,7 @@ import {
   checkSeriesSubscriptions, getSeriesSubscriptionNewMovies
 } from '@/api'
 import { getSeries } from '@/api'
+import { resolveCoverSrc } from '@/utils/media'
 
 const router = useRouter()
 

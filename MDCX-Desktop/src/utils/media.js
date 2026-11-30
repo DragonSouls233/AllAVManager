@@ -150,6 +150,44 @@ export const getMovieCoverUrl = (movie) => {
   return `${getServerBaseUrl()}/api/v1/movies/${movie.id}/cover/file`
 }
 
+/**
+ * 任意图片字段 → 可用的 <img src>。
+ * 🔴 2026-11-30：库里/接口里的图 URL 有三种形态，直接塞 <img src> 会裂：
+ *   ① 外部直链 http(s)（防盗链/被墙）② Windows 绝对路径 `E:\...\poster.jpg`（浏览器当 e: 协议）
+ *   ③ 站内相对路径。
+ * http 原样返回；本地绝对路径/UNC 走文件代理；其余原样。
+ */
+export const resolveAnyImageUrl = (raw) => {
+  if (!raw || typeof raw !== 'string') return ''
+  if (/^https?:\/\//i.test(raw)) return raw
+  if (/^data:/i.test(raw)) return raw
+  if (/^[a-zA-Z]:[\\/]/.test(raw) || raw.startsWith('\\\\')) return getFileProxyUrl(raw)
+  return raw
+}
+
+/**
+ * 通用封面解析（列表/卡片/推荐位统一入口）。
+ * 优先级：
+ *   1. 有 id + 模块 → 模块封面端点（后端本地缓存优先、缺图回源，绕过防盗链）
+ *   2. cover_url/poster_url/thumb_url 是 http → 原样（外站数据，如 JavDB 榜单）
+ *   3. 本地路径 → 文件代理
+ *   4. 都没有 → 占位图
+ * @param {object} item 影片对象
+ * @param {string} [fallbackModule] 缺 module_type 时使用的模块名（默认 jav）
+ */
+export const resolveCoverSrc = (item, fallbackModule = 'jav') => {
+  const m = item || {}
+  const mod = m.module_type || m.module || fallbackModule
+  const id = m.id ?? m.movie_id
+  if (id != null && mod) {
+    return `${getServerBaseUrl()}/api/v1/${mod}/movies/${id}/cover/file`
+  }
+  const raw = m.cover_url || m.poster_url || m.thumb_url || ''
+  if (/^https?:\/\//i.test(raw)) return raw
+  if (raw) return resolveAnyImageUrl(raw)
+  return defaultCover(m.code || m.title)
+}
+
 export const getMoviePosterUrl = (movie) => {
   if (!movie) return ''
   if (movie.id && movie.module_type) {

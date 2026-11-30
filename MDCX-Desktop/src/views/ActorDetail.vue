@@ -330,7 +330,7 @@ import { ref, computed, onMounted, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, VideoPlay, Star, StarFilled, Bell, Link, Plus, Camera, Delete, MagicStick, InfoFilled, Edit } from '@element-plus/icons-vue'
-import { defaultAvatar, defaultCover, getActorAvatarUrl, getMovieCoverUrl, getMoviePosterUrl, getMovieThumbUrl, getFileProxyUrl } from '@/utils/media'
+import { defaultAvatar, defaultCover, getActorAvatarUrl, getMovieCoverUrl, getMoviePosterUrl, getMovieThumbUrl, getFileProxyUrl, getMovieVersionBadges } from '@/utils/media'
 import EntityHero from '@/components/base/EntityHero.vue'
 
 const route = useRoute()
@@ -588,16 +588,13 @@ function getMovieCover(actor) {
   return getMovieCoverUrl(actor)
 }
 
-// 版本标记：中文字幕 / 破解流出 / 无码 / 无码中文 / 4K（后端 is_chinese / is_leak / is_uncensored / is_4k）
-const movieBadges = (movie) => {
-  const list = []
-  if (movie?.is_4k) list.push({ text: '4K', cls: '4k' })
-  if (movie?.is_leak) list.push({ text: '破解', cls: 'leak' })
-  if (movie?.is_chinese && movie?.is_uncensored) list.push({ text: '无码中文', cls: 'uc' })
-  else if (movie?.is_chinese) list.push({ text: '中文', cls: 'chinese' })
-  else if (movie?.is_uncensored) list.push({ text: '无码', cls: 'uncensored' })
-  return list
-}
+// 版本标记：直接复用全局 getMovieVersionBadges（与 JAV 影片库完全同一套规则），
+// 保证演员页看到的角标和影片库一致：
+//   高清无码(LTX) / 中文高清无码 / 无码中文(UC) / 中文(-C) / 无码 / 破解 / 4K / 字幕(外挂SRT)
+// 后端 /actors/{id}/movies 已返回 is_hd_uncensored、has_subtitle 等字段；
+// 旧版只返回 id/code/title/封面 ⇒ 角标永远是空的。
+const movieBadges = (movie) =>
+  getMovieVersionBadges(movie).map(b => ({ text: b.text, cls: `v-${b.type}` }))
 
 const handleAvatarError = (event) => {
   event.target.src = defaultAvatar(event.target.alt)
@@ -1153,6 +1150,8 @@ onMounted(() => {
   right: 6px;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
   pointer-events: none;
 }
@@ -1176,23 +1175,33 @@ onMounted(() => {
   background: #7f8c8d;
 }
 
-.movie-badge.chinese {
+.movie-badge.v-chinese {
   background: #e64545;
 }
 
-.movie-badge.leak {
+.movie-badge.v-leak {
   background: #9c27b0;
 }
 
-.movie-badge.uncensored {
+.movie-badge.v-uncensored {
   background: var(--accent);
 }
 
-.movie-badge.uc {
+.movie-badge.v-uc {
   background: #e67e22;
 }
 
-.movie-badge.4k {
+/* 高清无码（LTX）：与普通无码区分开，用蓝色 */
+.movie-badge.v-hd {
+  background: #3b82f6;
+}
+
+/* 外挂字幕（同目录 SRT）：青绿色，和「中文」硬字幕区分 */
+.movie-badge.v-sub {
+  background: #14b8a6;
+}
+
+.movie-badge.v-4k {
   background: #2ecc71;
 }
 

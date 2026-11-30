@@ -14,6 +14,8 @@
         v-if="movie"
         ref="playerRef"
         :url="videoUrl"
+        :subtitle-url="autoSubtitleUrl"
+        :subtitle-type="autoSubtitleType"
         :sprite-meta="spriteMeta"
         :audio-tracks="audioTracks"
         :qualities="hlsQualities"
@@ -776,7 +778,7 @@ import {
 import EmptyState from '@/components/EmptyState.vue'
 import ConnectionStatus from '@/components/ConnectionStatus.vue'
 import ShortcutHelp from '@/components/ShortcutHelp.vue'
-import { getServerBaseUrl, getSubtitleFileUrl } from '@/utils/media'
+import { getServerBaseUrl, getSubtitleFileUrl, resolveCoverSrc } from '@/utils/media'
 import { getModulePlayInfo, getModulePlayUrl } from '@/utils/play'
 
 const route = useRoute()
@@ -838,6 +840,19 @@ const gifForm = reactive({ duration: 3.0, width: 480, fps: 12 })
 
 // 字幕
 const subtitles = ref({ embedded: [], external: [] })
+
+// 自动加载第一个外挂字幕：后端 getPlayerConfig 已返回 subtitles，
+// 但此前播放器从不自动加载（只有点字幕表格行才 loadExternalSubtitle），
+// 导致封面显示「字幕」徽标、在线播放却无字幕。这里把首个外挂字幕转成 URL 传给播放器。
+const autoSubtitleUrl = computed(() => {
+  const first = subtitles.value?.external?.[0]
+  if (!first?.path) return ''
+  return getSubtitleFileUrl(route.params.id, first.path, activeModule())
+})
+const autoSubtitleType = computed(() => {
+  const ext = subtitles.value?.external?.[0]?.ext
+  return ext === '.vtt' ? 'vtt' : 'srt'
+})
 
 // ===== 字幕质检（只读分析，独立可选工具）=====
 const qualityVisible = ref(false)
@@ -1230,9 +1245,10 @@ const loadSeriesPlaylist = async () => {
 }
 
 const seriesCover = (m) => {
-  const u = m.cover_url
-  if (!u) return ''
-  return /^https?:\/\//i.test(u) ? u : `${getServerBaseUrl()}${u}`
+  // 🔴 2026-11-30：原来把 cover_url 直接拼 `${base}${u}`，
+  // 遇到 Windows 绝对路径（E:\...）会拼成 http://hostE:\... 必裂；统一走封面解析。
+  if (!m) return ''
+  return resolveCoverSrc(m, currentModule.value || 'jav')
 }
 
 // 跳转到系列中的某一部（手动点选或自动连播）

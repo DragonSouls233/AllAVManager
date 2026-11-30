@@ -66,8 +66,8 @@
         <div v-for="item in movies" :key="item.module + item.id" class="movie-card-item">
           <div class="cover" @click="goDetail(item)">
             <el-image
-              v-if="item.cover_url"
-              :src="item.cover_url"
+              v-if="item.cover_url || item.id"
+              :src="resolveCoverSrc(item, item.module)"
               fit="cover"
               class="cover-img"
               @error="onCoverError(item)"
@@ -110,6 +110,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { VideoCamera, Clock, Flag, Download, Refresh } from '@element-plus/icons-vue'
+import { resolveCoverSrc } from '@/utils/media'
 import {
   getQueueStats, listQueueMovies, toggleQueueFlag, exportQueueCsv
 } from '@/api'

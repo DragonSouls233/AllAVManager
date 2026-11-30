@@ -161,7 +161,7 @@
                   class="group-cell"
                   @click="onNodeClick(item)"
                 >
-                  <img v-if="item.cover_url" :src="item.cover_url" :alt="item.code" />
+                  <img v-if="item.cover_url || item.id" :src="resolveCoverSrc(item, 'jav')" :alt="item.code" />
                   <div v-else class="group-cell-fallback">
                     <el-icon><Picture /></el-icon>
                   </div>
@@ -193,7 +193,7 @@
               @click="onNodeClick(rec)"
             >
               <div class="rec-cover">
-                <img v-if="rec.cover_url" :src="rec.cover_url" :alt="rec.code" />
+                <img v-if="rec.cover_url || rec.id" :src="resolveCoverSrc(rec, 'jav')" :alt="rec.code" />
                 <div v-else class="rec-cover-fallback">
                   <el-icon><Picture /></el-icon>
                 </div>
@@ -236,6 +236,7 @@ import {
 import EmptyState from '@/components/EmptyState.vue'
 import RatingStars from '@/components/RatingStars.vue'
 import { getMovieGraph, getMovieRecommendations } from '@/api'
+import { resolveCoverSrc } from '@/utils/media'
 
 const router = useRouter()
 
