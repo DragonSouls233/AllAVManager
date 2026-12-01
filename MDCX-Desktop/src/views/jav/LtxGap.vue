@@ -85,8 +85,8 @@
             <div v-for="it in sortedItems" :key="it.code" class="card">
               <div class="cover">
                 <img
-                  v-if="it.cover"
-                  :src="it.cover"
+                  v-if="it.cover || it.jav_id"
+                  :src="it.cover || `${apiBase}/jav/movies/${it.jav_id}/cover/file`"
                   loading="lazy"
                   referrerpolicy="no-referrer"
                   @error="$event.target.style.display = 'none'"
@@ -183,6 +183,9 @@ import {
   getLtxLibrary, getLtxActor, refreshLtxSnapshot,
   getLtxCredential, saveLtxCredential,
 } from '@/api/jav'
+
+// 同源静态图片地址前缀（LTX 条目无自身封面时，回退到本地 JAV 库同番号封面）
+const apiBase = `${window.location.origin}/api/v1`
 
 const router = useRouter()
 
