@@ -42,6 +42,20 @@
         :loading="urlFixing"
         @click="fixActorUrls"
       >修复主页URL</el-button>
+
+      <!-- 视图切换（2026-12-01，对齐 peach 0.64 的「索引页可切可排序表格」）：
+           演员上千时卡片翻页效率很低，表格一屏能看 50 行且可按作品数/名字/入库时间排序。
+           选择记在 localStorage，下次进来保持。 -->
+      <div class="view-toggle">
+        <button
+          class="view-btn" :class="{ active: viewMode === 'card' }"
+          title="卡片视图" @click="setViewMode('card')"
+        >卡片</button>
+        <button
+          class="view-btn" :class="{ active: viewMode === 'table' }"
+          title="表格视图（可排序）" @click="setViewMode('table')"
+        >表格</button>
+      </div>
     </div>
 
     <!-- 国籍选择 TAB：国籍 = 扫描时记录的媒体根下顶级文件夹名（如 N:\澳大利亚\xxx → 澳大利亚） -->
@@ -64,7 +78,7 @@
       </span>
     </div>
 
-    <div class="actors-grid" v-loading="loading || natLoading">
+    <div v-if="viewMode === 'card'" class="actors-grid" v-loading="loading || natLoading">
       <div v-for="actor in actors" :key="actor.id" class="actor-card" @click="goActorDetail(actor.id)">
         <div class="actor-avatar">
           <img :src="getAvatarSrc(actor)" alt="" @error="handleAvatarError">
@@ -88,6 +102,71 @@
       </div>
       <el-empty v-if="!loading && !actors.length" description="暂无 PORNHub 演员，请先扫描影片" />
     </div>
+
+    <!-- 表格视图：与卡片同一份数据（store.loadActors），只是排版和排序入口不同 -->
+    <el-table
+      v-else
+      v-loading="loading || natLoading"
+      :data="actors"
+      size="small"
+      class="actor-table"
+      :default-sort="{ prop: store.actorSortBy, order: store.actorSortDir === 'asc' ? 'ascending' : 'descending' }"
+      @sort-change="onSortChange"
+      @row-dblclick="(row) => goActorDetail(row.id)"
+    >
+      <el-table-column label="演员" min-width="220">
+        <template #default="{ row }">
+          <div class="cell-actor">
+            <img class="cell-avatar" :src="getAvatarSrc(row)" alt="" @error="handleAvatarError">
+            <div class="cell-meta">
+              <a class="cell-name" @click="goActorDetail(row.id)">{{ row.name }}</a>
+              <span v-if="row.alias" class="cell-alias">{{ row.alias }}</span>
+            </div>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column label="国籍" width="110">
+        <template #default="{ row }">
+          <el-tag v-if="row.nationality" size="mini" type="info">{{ row.nationality }}</el-tag>
+          <span v-else class="dim">—</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="作品数" prop="movie_count" width="110" align="right" sortable="custom" />
+      <el-table-column label="资料状态" width="110">
+        <template #default="{ row }">
+          <el-tag v-if="row.profile_status" size="mini" :type="profileStatusType(row.profile_status)">
+            {{ profileStatusText(row.profile_status) }}
+          </el-tag>
+          <span v-else class="dim">—</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="来源" width="90">
+        <template #default="{ row }">
+          <el-tag size="mini" :type="row.source === 'scraper' ? 'success' : 'info'">
+            {{ sourceText(row.source) }}
+          </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="入库时间" prop="created_at" width="170" sortable="custom">
+        <template #default="{ row }">
+          <span class="dim">{{ formatTime(row.created_at) }}</span>
+        </template>
+      </el-table-column>
+      <el-table-column label="操作" width="130" align="right">
+        <template #default="{ row }">
+          <el-button text size="mini" @click="goActorDetail(row.id)">详情</el-button>
+          <a
+            v-if="row.profile_url" class="cell-link" :href="row.profile_url"
+            target="_blank" rel="noopener noreferrer"
+          >主页</a>
+        </template>
+      </el-table-column>
+    </el-table>
+
+    <el-empty
+      v-if="viewMode === 'table' && !loading && !actors.length"
+      description="暂无 PORNHub 演员，请先扫描影片"
+    />
 
     <!-- 🔴 2026-10-13：本页原先缺分页组件，832 位演员只能看到前 24 位、无法翻页 -->
     <div class="actors-pagination" v-if="store.actorTotal > 0">
@@ -121,6 +200,25 @@ const avatarScraping = ref(false)
 const urlSyncing = ref(false)
 const urlFixing = ref(false)
 const actors = ref([])
+
+// 视图模式：card | table（2026-12-01 新增，来自 peach 的索引页表格）
+const VIEW_KEY = 'pornhub.actors.viewMode'
+const viewMode = ref(localStorage.getItem(VIEW_KEY) === 'table' ? 'table' : 'card')
+function setViewMode(mode) {
+  if (viewMode.value === mode) return
+  viewMode.value = mode
+  localStorage.setItem(VIEW_KEY, mode)
+}
+
+// el-table 自定义排序 → 后端 sort_by/sort_dir 白名单只有这三个字段
+const SORTABLE = { movie_count: 'movie_count', name: 'name', created_at: 'created_at' }
+function onSortChange({ prop, order }) {
+  const col = SORTABLE[prop] || 'movie_count'
+  store.actorSortBy = col
+  store.actorSortDir = order === 'ascending' ? 'asc' : 'desc'
+  store.actorPage = 1          // 换排序回到第一页
+  return loadActors()
+}
 
 // 国籍 TAB
 const nationalities = ref([])
@@ -343,6 +441,17 @@ function profileStatusText(status) {
   return map[status] || status
 }
 
+function sourceText(source) {
+  const map = { folder: '扫描', scraper: '刮削', pornhub: '名单', scan: '扫描' }
+  return map[source] || source || '—'
+}
+
+/** 入库时间：后端给的是 str(datetime)，只取到分钟，避免表格里一长串微秒 */
+function formatTime(value) {
+  if (!value) return '—'
+  return String(value).replace('T', ' ').slice(0, 16)
+}
+
 function formatViews(n) {
   if (!n) return '0'
   if (n >= 1000000000) return (n / 1000000000).toFixed(1) + 'B'
@@ -410,4 +519,31 @@ onMounted(async () => {
 .actor-movies { font-size: 12px; color: #999; margin-bottom: 2px; }
 .actor-views { font-size: 11px; color: #e6a23c; margin-bottom: 4px; }
 .actor-completeness { display: flex; flex-wrap: wrap; justify-content: center; gap: 2px; margin-top: 4px; }
+
+/* 视图切换 */
+.view-toggle {
+  margin-left: auto; display: inline-flex; border: 1px solid var(--hairline, #dcdfe6);
+  border-radius: 8px; overflow: hidden; background: var(--bg-card, #fff);
+}
+.view-btn {
+  border: 0; background: transparent; cursor: pointer; padding: 6px 14px;
+  font-size: 13px; color: var(--text-regular, #606266); transition: background .15s, color .15s;
+}
+.view-btn + .view-btn { border-left: 1px solid var(--hairline, #dcdfe6); }
+.view-btn:hover { color: var(--accent, #409eff); }
+.view-btn.active { background: var(--accent, #409eff); color: #fff; }
+
+/* 表格视图 */
+.actor-table { width: 100%; }
+.cell-actor { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.cell-avatar {
+  width: 32px; height: 32px; border-radius: 50%; object-fit: cover; flex: 0 0 auto;
+  background: var(--bg-hover, #f5f7fa);
+}
+.cell-meta { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+.cell-name { color: var(--text-primary); font-weight: 600; cursor: pointer; }
+.cell-name:hover { color: var(--accent, #409eff); text-decoration: underline; }
+.cell-alias { font-size: 11px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-link { margin-left: 6px; font-size: 12px; color: var(--accent, #409eff); cursor: pointer; }
+.dim { color: var(--text-placeholder, #a8abb2); }
 </style>
