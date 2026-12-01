@@ -66,6 +66,21 @@
           <el-icon><Grid /></el-icon>
         </el-button>
       </el-tooltip>
+
+      <!-- 多选 + 批量改字段（2026-12-01，对齐 mdcz v0.23.0）：8 万部片子逐部改不现实 -->
+      <el-tooltip content="多选后批量修改同一字段（系列/片商/发行日期…）" placement="top">
+        <el-button :type="selectMode ? 'primary' : ''" @click="toggleSelectMode">
+          <el-icon><Select /></el-icon> {{ selectMode ? '退出多选' : '多选' }}
+        </el-button>
+      </el-tooltip>
+      <template v-if="selectMode">
+        <el-tag type="success">已选 {{ selectedCount }}</el-tag>
+        <el-button size="small" @click="selectPage">全选本页</el-button>
+        <el-button size="small" @click="clearSelection">清空</el-button>
+        <el-button type="warning" :disabled="!selectedCount" @click="batchDialog = true">
+          批量改字段
+        </el-button>
+      </template>
     </template>
 
     <!--
@@ -80,7 +95,15 @@
         empty-description="暂无 PORNHub 影片，请先扫描目录"
       >
         <template #default="{ item: m }">
-          <div class="movie-card" @click="goDetail(m.id)">
+          <div
+            class="movie-card"
+            :class="{ selecting: selectMode, picked: selectedIds.has(m.id) }"
+            @click="onCardClick(m)"
+          >
+            <!-- 多选态：点卡片=选中，不跳详情 -->
+            <div v-if="selectMode" class="pick-box" @click.stop="toggleSelect(m.id)">
+              <el-checkbox :model-value="selectedIds.has(m.id)" />
+            </div>
             <div class="cover">
               <img :src="getCoverSrc(m)" :alt="m.title" @error="onCoverError">
               <div class="cover-badge">{{ m.uploader || 'PH' }}</div>
@@ -172,6 +195,31 @@
         </div>
       </div>
     </el-dialog>
+
+    <!-- 批量改字段（2026-12-01）：选中影片 → 同一字段统一改成一个值 -->
+    <el-dialog v-model="batchDialog" title="批量改字段" width="460px" :close-on-click-modal="false">
+      <el-form label-width="90px">
+        <el-form-item label="字段">
+          <el-select v-model="batchField" style="width: 100%">
+            <el-option
+              v-for="(label, key) in BATCH_FIELDS" :key="key"
+              :label="label" :value="key"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="新值">
+          <el-input v-model="batchValue" placeholder="留空 = 清空该字段" clearable />
+        </el-form-item>
+      </el-form>
+      <p class="batch-tip">
+        将把选中的 <strong>{{ selectedCount }}</strong> 部影片的「{{ BATCH_FIELDS[batchField] }}」
+        统一改成上面的值。只改这一个字段，其它字段与封面/NFO 不变；改错了可以再改一次覆盖。
+      </p>
+      <template #footer>
+        <el-button @click="batchDialog = false">取消</el-button>
+        <el-button type="primary" :loading="batchSaving" @click="applyBatchEdit">应用</el-button>
+      </template>
+    </el-dialog>
   </PageShell>
 </template>
 
@@ -191,8 +239,9 @@ import {
   pornhubDedupScan,
   pornhubDedupApply,
   pornhubDedupStatus,
+  batchUpdatePornhubMovies,
 } from '@/api/pornhub'
-import { Link, Delete, MagicStick, Grid } from '@element-plus/icons-vue'
+import { Link, Delete, MagicStick, Grid, Select } from '@element-plus/icons-vue'
 import { Picture } from '@element-plus/icons-vue'
 import { usePendingPoll } from '@/query'
 
@@ -201,6 +250,73 @@ import { usePendingPoll } from '@/query'
 // 🔴 2026-10-13：补「批量刮削」入口。
 // 后端 /pornhub/movies/scrape-all-pending 一直存在，但前端从未绑定，
 // 导致 86350 部 pending 只能一部部手点——这是"补丁刮削没效果"的直接原因。
+// ===== 批量改字段（2026-12-01，对齐 mdcz v0.23.0）=====
+// 8 万部片子逐部进详情页改不现实：这里「选一批 → 同一字段统一改」。
+// 后端只接受白名单字段（app/api/routes/pornhub_routes.py::_BATCH_EDITABLE），
+// 不会动 code / cover / file_path 这类关键列。
+const BATCH_FIELDS = {
+  series: '系列',
+  studio: '片商',
+  maker: '制作商',
+  director: '导演',
+  release_date: '发行日期',
+  genre: '类别',
+  uploader: '上传者',
+}
+const selectMode = ref(false)
+const selectedIds = ref(new Set())
+const selectedCount = computed(() => selectedIds.value.size)
+const batchDialog = ref(false)
+const batchField = ref('series')
+const batchValue = ref('')
+const batchSaving = ref(false)
+
+function toggleSelectMode() {
+  selectMode.value = !selectMode.value
+  if (!selectMode.value) selectedIds.value = new Set()
+}
+function onCardClick(m) {
+  if (selectMode.value) toggleSelect(m.id)
+  else goDetail(m.id)
+}
+function toggleSelect(id) {
+  // Set 原地改不触发响应式，整体换新对象
+  const next = new Set(selectedIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedIds.value = next
+}
+function selectPage() {
+  const next = new Set(selectedIds.value)
+  for (const m of store.movies) next.add(m.id)
+  selectedIds.value = next
+}
+function clearSelection() {
+  selectedIds.value = new Set()
+}
+async function applyBatchEdit() {
+  if (!selectedCount.value) return
+  batchSaving.value = true
+  try {
+    const res = await batchUpdatePornhubMovies({
+      ids: [...selectedIds.value],
+      field: batchField.value,
+      value: batchValue.value,
+    })
+    ElMessage.success(
+      `已更新 ${res.updated} 部（命中 ${res.matched}）` +
+      (res.updated ? '' : '：与原来的值相同，没有改动')
+    )
+    batchDialog.value = false
+    selectedIds.value = new Set()
+    await loadMovies()
+  } catch (e) {
+    ElMessage.error('批量修改失败：' + (e?.response?.data?.detail || e.message || '未知错误'))
+  } finally {
+    batchSaving.value = false
+  }
+}
+
 async function startScrapeAll() {
   const n = store.pendingCount
   let go = true
@@ -484,4 +600,11 @@ watch(() => route.query, () => { store.page = 1; loadMovies() }, { deep: true })
 .dedup-result h4 { margin: 16px 0 8px; font-size: 14px; }
 .dedup-groups { max-height: 400px; overflow-y: auto; margin: 12px 0; }
 .dedup-actions { margin-top: 16px; display: flex; gap: 12px; }
+
+/* 多选态 */
+.movie-card.selecting { cursor: default; }
+.movie-card.picked { border-color: var(--accent, #409eff); box-shadow: 0 0 0 2px rgba(64,158,255,.35); }
+.pick-box { position: absolute; top: 8px; right: 8px; z-index: 5; background: rgba(255,255,255,.92); border-radius: 6px; padding: 1px 4px; }
+.movie-card { position: relative; }
+.batch-tip { margin: 4px 0 0; font-size: 12px; line-height: 1.7; color: var(--text-secondary, #606266); }
 </style>

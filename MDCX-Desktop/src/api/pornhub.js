@@ -216,3 +216,9 @@ export async function importHotmapRows(payload) {
 export async function verifyPornhubActorUrls(params = {}) {
   return api.post('/pornhub/actors/verify-urls', null, { params })
 }
+
+// ===== 影片批量改字段（2026-12-01）=====
+/** 把选中影片的同一字段统一改成同一个值（field 走后端白名单） */
+export async function batchUpdatePornhubMovies(payload) {
+  return api.patch('/pornhub/movies/batch-update', payload)
+}

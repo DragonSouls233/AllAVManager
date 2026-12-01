@@ -2658,3 +2658,84 @@ async def verify_actor_urls(
     finally:
         await session.close()
 
+
+# ========== 影片批量改字段 ==========
+#
+# 来源：mdcz v0.23.0「批量改一个字段」。此前影片库只能逐部进详情页改，
+# 80k+ 片子做一次「统一改片商/系列」几乎不可行。
+# 只允许白名单字段，避免前端传进来写坏 code/cover/file_path 这类关键列。
+
+_BATCH_EDITABLE = {
+    "series": "系列",
+    "studio": "片商",
+    "maker": "制作商",
+    "director": "导演",
+    "release_date": "发行日期",
+    "genre": "类别",
+    "uploader": "上传者",
+}
+
+
+@router.patch("/movies/batch-update")
+async def batch_update_movies(payload: dict):
+    """批量把同一字段改成同一个值。
+
+    body: {"ids": [1,2,3], "field": "series", "value": "XXX系列"}
+    - 只改白名单字段（见 `_BATCH_EDITABLE`），其余 400；
+    - 单次最多 500 部；
+    - `value` 传空字符串 = 清空该字段。
+    """
+    from sqlalchemy import select
+    from app.db.pornhub_models import PornhubMovie
+
+    ids = (payload or {}).get("ids") or []
+    field = (payload or {}).get("field")
+    value = (payload or {}).get("value", "")
+
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(status_code=400, detail="ids 不能为空")
+    if len(ids) > 500:
+        raise HTTPException(status_code=400, detail="单次最多 500 部")
+    if field not in _BATCH_EDITABLE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"field 只允许 {list(_BATCH_EDITABLE)} 之一",
+        )
+    try:
+        ids = [int(i) for i in ids]
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="ids 必须是整数数组")
+
+    new_value = ("" if value is None else str(value)).strip() or None
+
+    db = get_pornhub_db()
+    session = await db.get_session()
+    try:
+        movies = (await session.execute(
+            select(PornhubMovie).where(PornhubMovie.id.in_(ids))
+        )).scalars().all()
+        changed = []
+        for m in movies:
+            old = getattr(m, field)
+            if old == new_value:
+                continue
+            setattr(m, field, new_value)
+            changed.append({"id": m.id, "code": m.code, "old": old})
+        await session.commit()
+        logger.info(
+            "[pornhub] 批量改字段 field=%s value=%r 命中=%s 实改=%s",
+            field, new_value, len(movies), len(changed),
+        )
+        return {
+            "status": "ok",
+            "field": field,
+            "field_label": _BATCH_EDITABLE[field],
+            "value": new_value,
+            "matched": len(movies),
+            "updated": len(changed),
+            "missing": sorted(set(ids) - {m.id for m in movies}),
+            "changed": changed[:100],
+        }
+    finally:
+        await session.close()
+
