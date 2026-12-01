@@ -56,6 +56,9 @@ export const NAV = [
       { key: 'chinese-actors',    label: '国产 · 演员库',    emoji: '👤', to: '/chinese/actors',    moduleFlag: 'chinese',    legacy: ['/chinese/actors', '/chinese/actors/:id'] },
       { key: 'pornhub',    label: 'PORNHub',  emoji: '🌐', to: '/pornhub/movies',    countKey: 'movies', moduleFlag: 'pornhub',    legacy: ['/pornhub', '/pornhub/actors', '/pornhub/nationalities'] },
       { key: 'pornhub-actors',    label: 'PORNHub · 演员库', emoji: '👤', to: '/pornhub/actors',    moduleFlag: 'pornhub',    legacy: ['/pornhub/actors', '/pornhub/actors/:id'] },
+      // 2026-12-01：PORNHub 榜单（按播放量增速的树图），与演员库并列 —— 榜单里的演员
+      // 与本地演员表是两套数据（榜单只读外部快照，不写 actors）。
+      { key: 'pornhub-hotmap',    label: 'PORNHub · 榜单',   emoji: '📈', to: '/pornhub/hotmap',   moduleFlag: 'pornhub',    legacy: ['/pornhub/hotmap'] },
       { key: 'western',    label: '欧美',     emoji: '🌍', to: '/western/movies',    countKey: 'movies', moduleFlag: 'western',    legacy: ['/western', '/western/actors', '/western/config'] },
       { key: 'western-actors',    label: '欧美 · 演员库',     emoji: '👤', to: '/western/actors',     moduleFlag: 'western',    legacy: ['/western/actors', '/western/actors/:id'] },
       { key: 'anime',      label: '里番',     emoji: '📺', to: '/anime',             countKey: 'movies', moduleFlag: 'anime',      legacy: ['/anime/series', '/anime/favorites'] },

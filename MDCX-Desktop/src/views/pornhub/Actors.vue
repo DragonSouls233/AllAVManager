@@ -29,6 +29,19 @@
         :loading="urlSyncing"
         @click="syncActorUrls"
       >同步主页URL</el-button>
+      <!--
+        🔴 2026-12-01 补：同步进来的主页 URL 里有大量「显示名直填」的假 slug
+        （`/model/Abby Lovee7/videos` 含空格、`/model/798DS/videos` 含大写），
+        直接请求必 404，表现就是「演员不存在」。这里做离线规范化：
+        小写连字符化 + 去外部库防重名尾号 + 非 pornhub 域名清空。
+        先 dry_run 出方案给用户确认，再落库。
+      -->
+      <el-button
+        type="danger"
+        plain
+        :loading="urlFixing"
+        @click="fixActorUrls"
+      >修复主页URL</el-button>
     </div>
 
     <!-- 国籍选择 TAB：国籍 = 扫描时记录的媒体根下顶级文件夹名（如 N:\澳大利亚\xxx → 澳大利亚） -->
@@ -97,7 +110,7 @@ import { useRouter } from 'vue-router'
 import { usePornhubStore } from '@/stores/pornhub'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getAvatarSrc } from '@/utils/media'
-import { scrapeAllPornhubActorProfilesEnhanced, pornhubBackfillUrls } from '@/api/pornhub'
+import { scrapeAllPornhubActorProfilesEnhanced, pornhubBackfillUrls, verifyPornhubActorUrls } from '@/api/pornhub'
 
 const router = useRouter()
 const store = usePornhubStore()
@@ -106,6 +119,7 @@ const loading = ref(false)
 const batchScraping = ref(false)
 const avatarScraping = ref(false)
 const urlSyncing = ref(false)
+const urlFixing = ref(false)
 const actors = ref([])
 
 // 国籍 TAB
@@ -219,6 +233,77 @@ async function syncActorUrls() {
     ElMessage.error(`同步失败：${e?.message || e}`)
   } finally {
     urlSyncing.value = false
+  }
+}
+
+// 修复主页 URL（2026-12-01 新增）
+// 只做「形态」修正：小写连字符化、去外部库防重名尾号（Abby Lovee7 → abby-lovee）、
+// 非 pornhub.com 域名清空。不发网络请求、不改演员名/作品数/头像。
+// 修复后仍可能是「PornHub 上真没这个人」——那属于源站下架，只能靠刮削标 failed。
+const URL_FIX_REASONS = {
+  space_in_slug: 'URL 里含空格',
+  uppercase_slug: 'slug 含大写',
+  slug_normalized: 'slug 不合规',
+  empty_url_rebuilt: '原本没主页，按名字补建',
+  not_a_profile_path: '不是演员主页路径',
+  rebuilt: '重新拼接',
+}
+
+async function fixActorUrls() {
+  if (urlFixing.value) return
+  urlFixing.value = true
+  let plan = null
+  try {
+    plan = await verifyPornhubActorUrls({ dry_run: true })
+  } catch (e) {
+    urlFixing.value = false
+    ElMessage.error('分析失败，无法读取演员库')
+    return
+  }
+
+  const stats = plan?.stats || {}
+  if (!plan?.changes_total) {
+    urlFixing.value = false
+    ElMessage.success('所有演员的主页 URL 形态都已正常，无需修复')
+    return
+  }
+
+  const lines = Object.entries(plan?.reasons || {})
+    .filter(([k]) => k !== 'ok')
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, v]) => {
+      const label = k.startsWith('foreign_domain')
+        ? `非 PornHub 域名（${k.split(':')[1] || '?'}）故清空`
+        : (URL_FIX_REASONS[k] || k)
+      return `· ${label}：${v} 位`
+    })
+
+  try {
+    await ElMessageBox.confirm(
+      `共 ${stats.total} 位演员：改写 ${stats.rewrite} 位、清空 ${stats.clear} 位、保持 ${stats.keep} 位。<br><br>` +
+      `${lines.join('<br>')}<br><br>` +
+      '只改主页 URL 并置为「待刮削」，不动演员名/作品数/头像。是否继续？',
+      '修复主页URL',
+      {
+        confirmButtonText: '开始修复',
+        cancelButtonText: '取消',
+        type: 'warning',
+        dangerouslyUseHTMLString: true,
+      },
+    )
+  } catch {
+    urlFixing.value = false
+    return // 用户取消
+  }
+
+  try {
+    const res = await verifyPornhubActorUrls({ dry_run: false })
+    ElMessage.success(`已修复 ${res?.applied ?? 0} 位演员的主页 URL`)
+    await loadActors()
+  } catch (e) {
+    ElMessage.error('修复失败')
+  } finally {
+    urlFixing.value = false
   }
 }
 

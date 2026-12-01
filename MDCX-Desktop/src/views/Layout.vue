@@ -218,6 +218,10 @@
             <el-icon><User /></el-icon>
             <template #title>演员库</template>
           </el-menu-item>
+          <el-menu-item index="/pornhub/hotmap">
+            <el-icon><TrendCharts /></el-icon>
+            <template #title>榜单</template>
+          </el-menu-item>
           <el-menu-item index="/pornhub/nationalities">
             <el-icon><MapLocation /></el-icon>
             <template #title>国籍</template>
@@ -908,7 +912,8 @@ import {
   ChatLineRound, UserFilled, FolderOpened, CircleCheck, WarningFilled, Cloudy, Download, Grid,
   Film, Loading, RefreshLeft, RefreshRight, CircleCheckFilled, CloseBold,
   PictureFilled, Collection, Share, Promotion, SetUp,
-  Operation, OfficeBuilding, DataLine, Management, Key, Search, Reading, MapLocation, FirstAidKit
+  Operation, OfficeBuilding, DataLine, Management, Key, Search, Reading, MapLocation, FirstAidKit,
+  TrendCharts
 } from '@element-plus/icons-vue'
 import { getNsfwConfig, updateNsfwConfig, toggleNsfwMode } from '@/api'
 import { getSystemHealth, getDashboardStats, getTaskStats, getVersion, getTags } from '@/api'
@@ -1439,6 +1444,7 @@ const pageTitle = computed(() => {
     // PORNHub
     '/pornhub/movies': 'PORNHub - 影片库',
     '/pornhub/actors': 'PORNHub - 演员库',
+    '/pornhub/hotmap': 'PORNHub - 榜单',
     '/pornhub/nationalities': 'PORNHub - 国籍',
     '/pornhub/scrape': 'PORNHub - 刮削管理',
     '/pornhub/compare': 'PORNHub - 本地对比',

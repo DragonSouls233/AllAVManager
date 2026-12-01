@@ -1,0 +1,616 @@
+<template>
+  <div class="hotmap">
+    <!-- ── 头部：标题 + 数据状态 ── -->
+    <header class="hm-head">
+      <div class="hm-title">
+        <h2>PORNHub 榜单</h2>
+        <p class="hm-sub">
+          按<strong>播放量增速</strong>排名，不是按总量 —— 大前辈涨 1% 和小演员涨 30%
+          放在一起才看得出谁在往上走。
+          <span v-if="board?.meta?.latest_date" class="hm-date">
+            数据日 {{ board.meta.latest_date }}
+            <template v-if="board.meta.baseline_date"> · 基线 {{ board.meta.baseline_date }}</template>
+          </span>
+        </p>
+      </div>
+      <div class="hm-actions">
+        <el-select v-model="fetchLimit" size="small" style="width: 108px">
+          <el-option :value="50" label="抓 50 位" />
+          <el-option :value="100" label="抓 100 位" />
+          <el-option :value="200" label="抓 200 位" />
+        </el-select>
+        <el-button type="primary" size="small" :loading="refreshing" @click="startRefresh">
+          抓取今日榜单
+        </el-button>
+        <el-button size="small" :loading="loading" @click="loadBoard">刷新视图</el-button>
+      </div>
+    </header>
+
+    <!-- ── 控制条：分档 / 性别 / 窗口 ── -->
+    <div class="hm-controls">
+      <div class="hm-seg">
+        <button
+          v-for="m in MODES" :key="m.key"
+          class="seg-btn" :class="{ active: mode === m.key }"
+          @click="setMode(m.key)"
+        >
+          {{ m.label }}<span class="seg-hint">{{ m.hint }}</span>
+        </button>
+      </div>
+      <div class="hm-seg hm-seg-sm">
+        <button
+          v-for="g in GENDERS" :key="g.key"
+          class="seg-btn" :class="{ active: gender === g.key }"
+          @click="setGender(g.key)"
+        >{{ g.label }}</button>
+      </div>
+      <div class="hm-seg hm-seg-sm">
+        <button
+          v-for="w in WINDOWS" :key="w.key"
+          class="seg-btn" :class="{ active: window === w.key }"
+          @click="setWindow(w.key)"
+        >{{ w.label }}</button>
+      </div>
+      <div class="hm-legend">
+        <span class="lg-label">跑输</span>
+        <i class="lg-bar" />
+        <span class="lg-label">跑赢</span>
+      </div>
+    </div>
+
+    <!-- ── 今日之星 ── -->
+    <div v-if="board?.top_mover" class="hm-mover">
+      <img
+        v-if="board.top_mover.photo_url" class="mv-avatar"
+        :src="board.top_mover.photo_url" alt="" referrerpolicy="no-referrer"
+        @error="onAvatarError"
+      >
+      <div v-else class="mv-avatar mv-avatar-ph">{{ initials(board.top_mover.name) }}</div>
+      <div class="mv-body">
+        <div class="mv-kicker">今日之星 · {{ modeLabel }}</div>
+        <div class="mv-name">{{ board.top_mover.name }}</div>
+        <div class="mv-stats">
+          <span class="mv-pct">+{{ board.top_mover.growth_pct.toFixed(2) }}%</span>
+          <span class="mv-abs">{{ fmtViews(board.top_mover.growth_abs) }} 播放</span>
+          <span class="mv-rank">名次 {{ board.top_mover.rank }}</span>
+          <span class="mv-total">累计 {{ fmtViews(board.top_mover.total_views) }}</span>
+        </div>
+      </div>
+      <el-button text size="small" @click="openPerformer(board.top_mover)">查看走势 →</el-button>
+    </div>
+
+    <!-- ── 树图 ── -->
+    <section
+      ref="mapWrap" class="hm-map"
+      :class="{ 'is-empty': !tiles.length && !loading }"
+      v-loading="loading"
+    >
+      <div class="hm-map-inner" v-show="tiles.length" :style="{ height: mapHeight + 'px' }">
+        <div
+          v-for="(t, i) in tiles" :key="t.item.slug"
+          class="hm-tile"
+          :style="tileStyle(t, i)"
+          @mouseenter="onTileEnter($event, t.item)"
+          @mousemove="onTileMove($event)"
+          @mouseleave="hover = null"
+          @click="openPerformer(t.item)"
+        >
+          <template v-if="t.w > 78 && t.h > 36">
+            <div class="tile-name">{{ t.item.name }}</div>
+            <div v-if="t.h > 58" class="tile-pct" :class="{ neg: t.item.growth_pct < 0 }">
+              {{ t.item.growth_pct >= 0 ? '+' : '' }}{{ t.item.growth_pct.toFixed(2) }}%
+            </div>
+          </template>
+          <!-- 太小的方块不放文字：两三个字母只会变成噪点 -->
+          <span v-else-if="t.w > 46 && t.h > 28" class="tile-dot">
+            {{ t.item.name.slice(0, 2) }}
+          </span>
+        </div>
+      </div>
+
+      <div v-if="!loading && !tiles.length" class="hm-empty">
+        <el-empty :description="emptyText" :image-size="90">
+          <div class="hm-empty-actions">
+            <el-button type="primary" size="small" @click="startRefresh">抓取今日榜单</el-button>
+            <el-button size="small" @click="pickFile">导入 hotmap.cam data.json</el-button>
+          </div>
+          <p class="hm-empty-tip">
+            榜单需要<strong>至少两天</strong>的快照才能算增速：第一次抓取只建基线，
+            隔天再抓一次才会出现涨幅。每天抓一次即可长期可用。
+          </p>
+        </el-empty>
+      </div>
+    </section>
+
+    <!-- ── 悬浮提示 ── -->
+    <div
+      v-if="hover" class="hm-tip"
+      :style="{ left: hover.x + 14 + 'px', top: hover.y + 14 + 'px' }"
+    >
+      <div class="tip-name">{{ hover.item.name }}</div>
+      <div class="tip-row">
+        <span :class="hover.item.growth_pct >= 0 ? 'up' : 'down'">
+          {{ hover.item.growth_pct >= 0 ? '+' : '' }}{{ hover.item.growth_pct.toFixed(2) }}%
+        </span>
+        <span class="tip-dim">{{ fmtViews(hover.item.growth_abs) }}</span>
+      </div>
+      <div class="tip-row tip-dim">
+        名次 {{ hover.item.rank }} · 累计 {{ fmtViews(hover.item.total_views) }}
+      </div>
+      <div v-if="hover.item.country" class="tip-row tip-dim">{{ hover.item.country }}</div>
+    </div>
+
+    <!-- ── 排行榜表 ── -->
+    <section v-if="board?.items?.length" class="hm-table-card">
+      <div class="hm-table-head">
+        <h3>排行明细 <span class="dim">（前 {{ Math.min(board.items.length, 50) }} 位 / 共 {{ board.items.length }} 位）</span></h3>
+        <span class="dim small">
+          已过滤基准播放量 &lt; {{ fmtViews(board.meta?.min_baseline_views || 1000000) }} 的演员
+          <template v-if="board.meta?.filtered_low_baseline">
+            · {{ board.meta.filtered_low_baseline }} 位
+          </template>
+        </span>
+      </div>
+      <el-table :data="board.items.slice(0, 50)" size="small" :show-overflow-tooltip="true">
+        <el-table-column label="#" width="56">
+          <template #default="{ $index }">{{ $index + 1 }}</template>
+        </el-table-column>
+        <el-table-column label="演员" min-width="180">
+          <template #default="{ row }">
+            <a class="row-name" @click="openPerformer(row)">{{ row.name }}</a>
+            <el-tag v-if="row.country" size="mini" type="info" class="row-tag">{{ row.country }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="涨幅" width="110" align="right">
+          <template #default="{ row }">
+            <span :class="row.growth_pct >= 0 ? 'up strong' : 'down strong'">
+              {{ row.growth_pct >= 0 ? '+' : '' }}{{ row.growth_pct.toFixed(2) }}%
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column label="新增播放" width="120" align="right">
+          <template #default="{ row }">{{ fmtViews(row.growth_abs) }}</template>
+        </el-table-column>
+        <el-table-column label="累计播放" width="120" align="right">
+          <template #default="{ row }">{{ fmtViews(row.total_views) }}</template>
+        </el-table-column>
+        <el-table-column label="榜单名次" width="96" align="right" prop="rank" />
+        <el-table-column label="" width="88">
+          <template #default="{ row }">
+            <el-button text size="mini" @click="openPerformer(row)">走势</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+    </section>
+
+    <!-- ── 数据状态 ── -->
+    <footer class="hm-foot">
+      <span>
+        快照 {{ status?.total_rows ?? 0 }} 条 / {{ status?.day_count ?? 0 }} 天
+        <template v-if="status?.latest_date"> · 最新 {{ status.latest_date }}</template>
+      </span>
+      <span v-if="lastRun && lastRun.saved !== undefined">
+        最近一次抓取：{{ lastRun.gender === 'male' ? '男' : '女' }}榜 · 存 {{ lastRun.saved }} 位
+        <template v-if="lastRun.failed"> · 失败 {{ lastRun.failed }}</template>
+        <template v-if="lastRun.elapsed_sec"> · {{ lastRun.elapsed_sec }}s</template>
+      </span>
+      <span v-if="lastRun?.errors?.length" class="hm-warn" :title="lastRun.errors.join('\n')">
+        ⚠ {{ lastRun.errors[0] }}
+      </span>
+    </footer>
+
+    <!-- ── 演员走势抽屉 ── -->
+    <el-drawer v-model="drawer" title="演员走势" size="420px">
+      <div v-if="detail" class="person">
+        <div class="person-head">
+          <img
+            v-if="detail.photo_url" :src="detail.photo_url" class="person-avatar"
+            alt="" referrerpolicy="no-referrer" @error="onAvatarError"
+          >
+          <div v-else class="person-avatar person-avatar-ph">{{ initials(detail.name) }}</div>
+          <div>
+            <div class="person-name">{{ detail.name }}</div>
+            <div class="person-meta dim">
+              <template v-if="detail.country">{{ detail.country }} · </template>
+              {{ detail.points.length }} 天记录
+            </div>
+          </div>
+        </div>
+
+        <svg v-if="spark" class="spark" viewBox="0 0 340 90" preserveAspectRatio="none">
+          <polyline :points="spark.line" fill="none" stroke="#22c55e" stroke-width="2" />
+          <polygon :points="spark.area" fill="rgba(34,197,94,.15)" />
+        </svg>
+        <div v-if="spark" class="spark-axis dim">
+          <span>{{ detail.points[0].date }}</span>
+          <span>{{ detail.points[detail.points.length - 1].date }}</span>
+        </div>
+
+        <el-table :data="[...detail.points].reverse()" size="mini" max-height="320">
+          <el-table-column prop="date" label="日期" width="112" />
+          <el-table-column label="累计播放" align="right">
+            <template #default="{ row }">{{ fmtViews(row.total_views) }}</template>
+          </el-table-column>
+          <el-table-column prop="rank" label="名次" width="70" align="right" />
+        </el-table>
+
+        <a class="person-link" :href="detail.profile_url" target="_blank" rel="noopener noreferrer">
+          打开 PornHub 主页 ↗
+        </a>
+      </div>
+    </el-drawer>
+
+    <input ref="fileInput" type="file" accept=".json,application/json" class="hm-file" @change="importFile">
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  getHotmapBoard, getHotmapStatus, refreshHotmap, importHotmapRows,
+  getPornhubHotmapPerformer,
+} from '@/api/pornhub'
+import { squarify, growthColor } from '@/utils/treemap'
+
+const MODES = [
+  { key: 'rising', label: '上升新星', hint: '51-250' },
+  { key: 'gems', label: '遗珠', hint: '251-500' },
+  { key: 'celebs', label: '头部', hint: '1-50' },
+]
+const GENDERS = [
+  { key: 'female', label: '女演员' },
+  { key: 'male', label: '男演员' },
+]
+const WINDOWS = [
+  { key: '1d', label: '1 天' },
+  { key: '7d', label: '7 天' },
+  { key: '30d', label: '30 天' },
+]
+
+const mode = ref('rising')
+const gender = ref('female')
+const window = ref('1d')
+
+const board = ref(null)
+const status = ref(null)
+const loading = ref(false)
+const refreshing = ref(false)
+const fetchLimit = ref(100)
+
+const mapWrap = ref(null)
+const mapWidth = ref(960)
+const mapHeight = computed(() => Math.round(Math.min(560, Math.max(360, mapWidth.value * 0.52))))
+
+const hover = ref(null)
+const drawer = ref(false)
+const detail = ref(null)
+const fileInput = ref(null)
+
+let ro = null
+let pollTimer = null
+
+const modeLabel = computed(() => MODES.find(m => m.key === mode.value)?.label || '')
+const lastRun = computed(() => status.value?.last_run || board.value?.meta?.last_run || null)
+
+const tiles = computed(() => {
+  const items = board.value?.items || []
+  if (!items.length) return []
+  // 树图面积必须为正：负增长统一压到 0.1，只为“还在图上”，不计入面积语义
+  const values = items.map(it => ({ ...it, value: Math.max(it.growth_pct, 0.1) }))
+  return squarify(values, mapWidth.value, mapHeight.value)
+})
+
+const emptyText = computed(() => {
+  if (!status.value) return '加载中…'
+  if (!status.value.total_rows) return '还没有榜单快照'
+  if (status.value.day_count < 2) return '快照只有 1 天，还不能算增速'
+  const meta = board.value?.meta
+  if (meta?.reason === 'no_cohort') return '该分档暂无符合条件的演员'
+  return '暂无数据'
+})
+
+const spark = computed(() => {
+  const pts = detail.value?.points || []
+  if (pts.length < 2) return null
+  const vals = pts.map(p => p.total_views || 0)
+  const min = Math.min(...vals)
+  const max = Math.max(...vals)
+  const span = max - min || 1
+  const coords = vals.map((v, i) => {
+    const x = (i / (vals.length - 1)) * 340
+    const y = 84 - ((v - min) / span) * 76
+    return [x, y]
+  })
+  const line = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')
+  const area = `0,90 ${line} 340,90`
+  return { line, area }
+})
+
+function tileStyle(t, i) {
+  // +1px 冗余盖住浮点缝隙；z-index 让大块在下、小块在上（小块文字更易读）
+  return {
+    left: `${t.x}px`,
+    top: `${t.y}px`,
+    width: `${Math.max(0, t.w - 1)}px`,
+    height: `${Math.max(0, t.h - 1)}px`,
+    background: growthColor(t.item.percentile),
+    zIndex: 10 + (i > 40 ? 1 : 0),
+  }
+}
+
+async function loadBoard() {
+  loading.value = true
+  try {
+    board.value = await getHotmapBoard({ mode: mode.value, gender: gender.value, window: window.value })
+  } catch (e) {
+    board.value = null
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadStatus() {
+  try {
+    status.value = await getHotmapStatus()
+  } catch (e) {
+    status.value = { total_rows: 0, day_count: 0, dates: [] }
+  }
+}
+
+function setMode(v) {
+  if (mode.value === v) return
+  mode.value = v
+  loadBoard()
+}
+function setGender(v) {
+  if (gender.value === v) return
+  gender.value = v
+  loadBoard()
+}
+function setWindow(v) {
+  if (window.value === v) return
+  window.value = v
+  loadBoard()
+}
+
+async function startRefresh() {
+  try {
+    await ElMessageBox.confirm(
+      `将从 PornHub 官方 top 榜抓取前 ${fetchLimit.value} 位（${gender.value === 'male' ? '男' : '女'}演员）的累计播放量。\n` +
+      '串行限速抓取，约需 ' + Math.max(1, Math.round(fetchLimit.value / 30)) + ' 分钟，可在后台运行。\n' +
+      '同一天重复抓取只更新数据，不会重复建快照。',
+      '抓取今日榜单',
+      { confirmButtonText: '开始抓取', cancelButtonText: '取消', type: 'info' },
+    )
+  } catch { return }
+
+  refreshing.value = true
+  try {
+    const res = await refreshHotmap({ gender: gender.value, limit: fetchLimit.value })
+    ElMessage.success(res?.message || '已开始抓取（后台进行）')
+    startPolling()
+  } catch (e) {
+    ElMessage.error('启动抓取失败')
+  } finally {
+    refreshing.value = false
+  }
+}
+
+function startPolling() {
+  clearPolling()
+  const startedAt = lastRun.value?.started_at || null
+  const begun = Date.now()
+  pollTimer = setInterval(async () => {
+    if (Date.now() - begun > 15 * 60 * 1000) { clearPolling(); return }
+    await loadStatus()
+    const run = status.value?.last_run
+    // 出现一条新的、已完成的运行记录 → 立刻刷新榜单
+    if (run && run.finished_at && run.started_at !== startedAt) {
+      clearPolling()
+      ElMessage.success(`抓取完成：存 ${run.saved} 位，失败 ${run.failed}`)
+      await loadBoard()
+    }
+  }, 5000)
+}
+function clearPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
+}
+
+function onTileEnter(e, item) {
+  hover.value = { item, x: e.clientX, y: e.clientY }
+}
+function onTileMove(e) {
+  if (hover.value) { hover.value.x = e.clientX; hover.value.y = e.clientY }
+}
+
+async function openPerformer(item) {
+  if (!item?.slug) return
+  drawer.value = true
+  detail.value = { name: item.name, points: [], photo_url: item.photo_url, profile_url: item.profile_url, country: item.country }
+  try {
+    const res = await getPornhubHotmapPerformer(item.slug)
+    if (res) detail.value = res
+  } catch (e) {
+    // 历史拿不到不影响抽屉先展示榜单元数据
+  }
+}
+
+function pickFile() {
+  fileInput.value?.click()
+}
+
+async function importFile(ev) {
+  const file = ev.target.files?.[0]
+  if (!file) return
+  try {
+    const text = await file.text()
+    const parsed = JSON.parse(text)
+    const rows = Array.isArray(parsed) ? parsed : (parsed.rows || parsed.data || [])
+    if (!Array.isArray(rows) || !rows.length) {
+      ElMessage.error('文件里没有识别到 rows 数组')
+      return
+    }
+    const res = await importHotmapRows({ rows, source: file.name })
+    ElMessage.success(`导入完成：${res.saved} 行${res.skipped ? `，跳过 ${res.skipped} 行` : ''}`)
+    await Promise.all([loadStatus(), loadBoard()])
+  } catch (e) {
+    ElMessage.error('导入失败：文件不是合法 JSON 或格式不匹配')
+  } finally {
+    ev.target.value = ''
+  }
+}
+
+function fmtViews(n) {
+  const v = Number(n) || 0
+  const abs = Math.abs(v)
+  if (abs >= 1e9) return (v / 1e9).toFixed(2) + 'B'
+  if (abs >= 1e6) return (v / 1e6).toFixed(2) + 'M'
+  if (abs >= 1e3) return (v / 1e3).toFixed(1) + 'K'
+  return String(Math.round(v))
+}
+function initials(name) {
+  return (name || '?').trim().slice(0, 2).toUpperCase()
+}
+function onAvatarError(e) {
+  e.target.style.visibility = 'hidden'
+}
+
+onMounted(async () => {
+  await nextTick()
+  await loadStatus()
+  await loadBoard()
+  const el = mapWrap.value
+  if (el && typeof ResizeObserver !== 'undefined') {
+    ro = new ResizeObserver(entries => {
+      const w = entries[0]?.contentRect?.width || 0
+      if (w > 200) mapWidth.value = Math.round(w)
+    })
+    ro.observe(el)
+    mapWidth.value = Math.round(el.clientWidth || 960)
+  }
+})
+
+onBeforeUnmount(() => {
+  clearPolling()
+  ro?.disconnect()
+  ro = null
+})
+</script>
+
+<style scoped>
+.hotmap { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+/* 头部 */
+.hm-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
+.hm-title h2 { margin: 0; font-size: 20px; color: var(--text-primary); }
+.hm-sub { margin: 4px 0 0; font-size: 12px; color: var(--text-secondary); max-width: 720px; line-height: 1.6; }
+.hm-date { margin-left: 6px; color: var(--text-placeholder); }
+.hm-actions { display: flex; gap: 8px; align-items: center; }
+
+/* 控制条 */
+.hm-controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.hm-seg { display: inline-flex; border: 1px solid var(--hairline, #dcdfe6); border-radius: 10px; overflow: hidden; background: var(--bg-card, #fff); }
+.seg-btn {
+  border: 0; background: transparent; cursor: pointer; padding: 7px 14px;
+  font-size: 13px; color: var(--text-regular, #606266); display: inline-flex;
+  align-items: center; gap: 6px; transition: background .15s, color .15s;
+}
+.seg-btn + .seg-btn { border-left: 1px solid var(--hairline, #dcdfe6); }
+.seg-btn:hover { color: var(--accent, #409eff); }
+.seg-btn.active { background: var(--accent, #409eff); color: #fff; }
+.seg-hint { font-size: 11px; opacity: .65; }
+.hm-legend { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary); }
+.lg-bar { width: 96px; height: 8px; border-radius: 4px; background: linear-gradient(90deg, hsl(4 58% 33%), hsl(70 64% 38%), hsl(132 68% 40%)); }
+.lg-label { white-space: nowrap; }
+
+/* 今日之星 */
+.hm-mover {
+  display: flex; align-items: center; gap: 14px; padding: 12px 16px;
+  border: 1px solid var(--hairline, #e4e7ed); border-radius: 12px;
+  background: linear-gradient(90deg, rgba(34,197,94,.10), rgba(34,197,94,0) 62%), var(--bg-card, #fff);
+}
+.mv-avatar { width: 52px; height: 52px; border-radius: 50%; object-fit: cover; background: var(--bg-hover, #f5f7fa); flex: 0 0 auto; }
+.mv-avatar-ph { display: flex; align-items: center; justify-content: center; font-weight: 700; color: #16a34a; }
+.mv-body { min-width: 0; }
+.mv-kicker { font-size: 11px; letter-spacing: .08em; color: #16a34a; text-transform: uppercase; }
+.mv-name { font-size: 16px; font-weight: 700; color: var(--text-primary); }
+.mv-stats { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
+.mv-pct { color: #16a34a; font-weight: 700; }
+.hm-mover > :last-child { margin-left: auto; }
+
+/* 树图 */
+.hm-map {
+  position: relative; border-radius: 12px; overflow: hidden;
+  background: #0b0f14; border: 1px solid var(--hairline, #e4e7ed);
+  min-height: 360px; padding: 8px;
+}
+/* 没有数据时不摆一块大黑框：换成和卡片一致的浅底，空状态居中 */
+.hm-map.is-empty {
+  background: var(--bg-card, #fff); min-height: 300px;
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.hm-map.is-empty .hm-empty { padding: 0; }
+.hm-map-inner { position: relative; width: 100%; }
+.hm-tile {
+  position: absolute; overflow: hidden; cursor: pointer;
+  border-radius: 4px; padding: 6px 7px; box-sizing: border-box;
+  transition: filter .12s ease, transform .12s ease;
+  box-shadow: inset 0 0 0 1px rgba(0,0,0,.28);
+}
+.hm-tile:hover { filter: brightness(1.18); transform: scale(1.004); z-index: 99 !important; }
+.tile-name {
+  font-size: 12px; font-weight: 600; color: #fff; line-height: 1.25;
+  text-shadow: 0 1px 2px rgba(0,0,0,.45);
+  overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  word-break: break-word;
+}
+.tile-pct { font-size: 11px; color: rgba(255,255,255,.92); margin-top: 2px; font-variant-numeric: tabular-nums; text-shadow: 0 1px 2px rgba(0,0,0,.4); }
+/* 方块里的涨幅一律白字：绿底上再写绿字会糊成一片（.up 是给表格/提示用的） */
+.tile-pct.neg { color: #fecaca; }
+.tile-dot { font-size: 10px; color: rgba(255,255,255,.8); }
+.hm-empty { padding: 24px 0; }
+
+/* 提示 */
+.hm-tip {
+  position: fixed; z-index: 3000; pointer-events: none;
+  background: rgba(17,24,39,.94); color: #fff; border-radius: 8px;
+  padding: 8px 10px; font-size: 12px; line-height: 1.5; min-width: 160px;
+  box-shadow: 0 8px 24px rgba(0,0,0,.35);
+}
+.tip-name { font-weight: 700; margin-bottom: 2px; }
+.tip-row { display: flex; gap: 8px; align-items: baseline; }
+.tip-dim { color: rgba(255,255,255,.62); }
+.up { color: #22c55e; }
+.down { color: #ef4444; }
+.tip-row .up, .tip-row .down { font-weight: 700; }
+.strong { font-weight: 700; }
+
+/* 表格 */
+.hm-table-card { border: 1px solid var(--hairline, #e4e7ed); border-radius: 12px; background: var(--bg-card, #fff); padding: 12px 14px; }
+.hm-table-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.hm-table-head h3 { margin: 0; font-size: 14px; color: var(--text-primary); }
+.dim { color: var(--text-secondary); font-weight: 400; }
+.small { font-size: 11px; }
+.row-name { color: var(--accent, #409eff); cursor: pointer; }
+.row-name:hover { text-decoration: underline; }
+.row-tag { margin-left: 6px; }
+
+/* 底部 */
+.hm-foot { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-placeholder); }
+.hm-warn { color: #e6a23c; cursor: help; }
+.hm-empty-actions { display: flex; gap: 8px; justify-content: center; margin-bottom: 8px; }
+.hm-empty-tip { font-size: 12px; color: var(--text-secondary); max-width: 460px; margin: 0 auto; line-height: 1.7; }
+.hm-file { display: none; }
+
+/* 抽屉 */
+.person { display: flex; flex-direction: column; gap: 14px; }
+.person-head { display: flex; align-items: center; gap: 12px; }
+.person-avatar { width: 56px; height: 56px; border-radius: 50%; object-fit: cover; background: var(--bg-hover, #f5f7fa); }
+.person-avatar-ph { display: flex; align-items: center; justify-content: center; font-weight: 700; color: #16a34a; }
+.person-name { font-size: 16px; font-weight: 700; color: var(--text-primary); }
+.person-meta { font-size: 12px; }
+.spark { width: 100%; height: 90px; background: var(--bg-hover, #f8fafc); border-radius: 8px; }
+.spark-axis { display: flex; justify-content: space-between; font-size: 11px; margin-top: -4px; }
+.person-link { font-size: 13px; color: var(--accent, #409eff); }
+</style>

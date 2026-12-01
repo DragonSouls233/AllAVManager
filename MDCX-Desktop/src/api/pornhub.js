@@ -182,3 +182,37 @@ export async function pornhubVideoSearch(params = {}) {
 export async function pornhubVideoDownload(viewkey, quality = 'auto') {
   return api.post(`/pornhub/videos/download/${viewkey}`, { quality })
 }
+
+// ===== 榜单（HotMap）=====
+// 对应 views/pornhub/HotMap.vue：按播放量增速的矩形树图 + 排行明细。
+
+/** 榜单数据：mode=rising|gems|celebs，gender=female|male，window=1d|7d|30d */
+export async function getHotmapBoard(params = {}, { signal } = {}) {
+  return api.get('/pornhub/hotmap/board', { params, signal })
+}
+
+/** 快照概览：有哪几天、各多少条、最近一次抓取结果 */
+export async function getHotmapStatus() {
+  return api.get('/pornhub/hotmap/status')
+}
+
+/** 后台抓一轮榜单（串行限速，limit=100 约 3-5 分钟） */
+export async function refreshHotmap(params = {}) {
+  return api.post('/pornhub/hotmap/refresh', null, { params })
+}
+
+/** 单演员播放量历史（抽屉走势） */
+export async function getPornhubHotmapPerformer(slug) {
+  return api.get(`/pornhub/hotmap/performer/${encodeURIComponent(slug)}`)
+}
+
+/** 导入外部快照（兼容 hotmap.cam/data.json 行格式） */
+export async function importHotmapRows(payload) {
+  return api.post('/pornhub/hotmap/import', payload, { timeout: 180000 })
+}
+
+// ===== 演员主页 URL 整改 =====
+/** 批量规范化演员 profile_url（dry_run 只出方案） */
+export async function verifyPornhubActorUrls(params = {}) {
+  return api.post('/pornhub/actors/verify-urls', null, { params })
+}

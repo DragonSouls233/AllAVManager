@@ -779,6 +779,14 @@ export const routes = [
         component: () => import('@/views/pornhub/Actors.vue')
       },
       {
+        path: 'pornhub/hotmap',
+        name: 'PornhubHotMap',
+        // 榜单页：按播放量增速的矩形树图（数据来自 pornhub_hotmap 每日快照，
+        // 与演员表解耦，不写 actors）。
+        component: () => import('@/views/pornhub/HotMap.vue'),
+        meta: { title: 'PORNHUB · 榜单' }
+      },
+      {
         path: 'pornhub/nationalities',
         name: 'PornhubNationalities',
         component: () => import('@/views/pornhub/Nationalities.vue'),
