@@ -245,6 +245,11 @@ class MergeConfig:
                 "javdb_new": 60,        # JavDB 新版
                 "getchu_dl": 60,        # Getchu DL
                 "theporndb_movies": 60, # ThePornDB Movies
+
+                # === 2026-12-01 中文补充源（30）— JavDB 匿名失效后的中文缺口 ===
+                # javtxt 免登录补中文标题/简介，优先级低于 avmoo(15)/javdb(10)，
+                # 保证主力源有中文时不抢；主力源无中文时才由它兜底。
+                "javtxt": 30,
             }
         if self.tag_source_priority is None:
             # 标签来源优先级（数字越小越优先用于标签排序）
@@ -344,6 +349,7 @@ class MergeConfig:
                 "title": {
                     "pornhub": 60, "pornhub_api": 5,
                     "javdb": 5, "javbus": 10, "avmoo": 8, "airav": 20,
+                    "javtxt": 28,  # 中文源兜底：低于 avmoo/javdb，高于 airav 之外的兜底
                 },
                 # ---- 厂商 / 厂牌：官方厂商源最权威 ----
                 # 聚合站会把 "S1 NO.1 STYLE" 之类简写或译名当成厂商名。
@@ -384,6 +390,7 @@ class MergeConfig:
                     "airav": 10, "javdb": 12, "avmoo": 15,
                     "fc2": 8, "fc2ppvdb": 15,
                     "pornhub": 30, "javbus": 25,
+                    "javtxt": 20,  # 中文简介兜底：低于 javdb/avmoo，高于日文源
                 },
                 # ---- 演员：官方/结构化源的演员表最完整 ----
                 "actors": {
@@ -828,6 +835,7 @@ class ResultMerger:
             "airav", "iqqtv", "cnmdb", "hdouban",
             "hscangku", "madouqu", "mdtv", "love6", "lulubar",
             "cableav", "avsex", "fantastica", "airav_cc",
+            "javtxt",  # 2026-12-01 中文补充源（title=中文，original_title=日文）
         }
 
         # 1) 中文源标题候选，按 source_priority 升序（数字小优先）

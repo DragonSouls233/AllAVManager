@@ -33,10 +33,13 @@ class AvbaseCrawler(BaseCrawler):
     supported_prefixes = []
     description = "Avbase JAV数据库站点"
     language = "ja"
+    # 🔴 2026-12-01 复活：站点其实没关，是直连被 CF 挡。走内置 Xray 代理实测
+    #   /works?q= 返回 200 + __NEXT_DATA__，6 个真实番号 3/6 命中（2~6s/部）。
+    requires_proxy = True
 
     async def scrape(self, code: str) -> Optional[ScrapeResult]:
         """刮削指定番号"""
-        async with AsyncHttpClient() as client:
+        async with AsyncHttpClient(proxy=self._proxy) as client:
             try:
                 # 搜索
                 search_url = f"{self.base_url}/works?q={quote(code)}"

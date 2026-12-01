@@ -49,7 +49,10 @@ DISABLED_CRAWLERS: set[str] = {
     "javlibrary",   # www.javlibrary.com → Cloudflare 封禁
     "love6",        # love6.tv → SSL 协商失败
     "fc2hub",       # javten.com → 403（且为 fc2 模块）
-    "avbase",       # www.avbase.net → Cloudflare 封禁
+    # 🔴 2026-12-01 复活移出：avbase.net 直连被 CF 挡，但走内置 Xray 代理实测
+    #   /works?q= 返回 200 + __NEXT_DATA__，6 番号 3/6 命中。已加 requires_proxy=True，
+    #   作为备用源补位（canon AUX 尾部），不再禁用。
+    # "avbase",     # 旧判定：www.avbase.net → Cloudflare 封禁（已纠正）
     "airav",        # cn.airav.wiki → HTTP 521
     "airav_cc",     # airav.io → 403
     "gachi",        # www.gachinet.com → 代理无法解析

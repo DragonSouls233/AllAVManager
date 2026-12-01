@@ -46,11 +46,17 @@ SOURCE_LABELS: dict[str, str] = {
     "javdb_new": "JavDB 新版（App 通道兜底）",
     "javdatabase": "JavDatabase（有码专精）",
     "freejavbt": "FreeJavBT",
+    # 2026-12-01 新增：LibreDMM 公开 API（DMM 作品镜像，免登录字段齐全）
+    "libredmm": "LibreDMM（DMM 镜像，字段齐全）",
     # HEYZO（P1-4 接入的辅助兜底源）。
     # ⚠️ UI 必须写清番号形态：heyzo crawler 有番号守卫，只处理**纯数字番号**
     # （如 3954）与 `HEYZO-` 前缀，普通有码番号（ABC-123）直接返回 None，
     # 不发网络也不污染源序。不加这句说明，用户会以为它是通用源而白等一轮。
     "heyzo": "HEYZO（英文站，仅纯数字/HEYZO- 番号）",
+    # 2026-12-01 复活：走代理可用，作辅助源补位（实测 6 番号 3/6 命中）
+    "avbase": "Avbase（辅助补位，走代理）",
+    # 2026-12-01 新增：javtxt 中文补充（免登录，补中文标题/简介，JavDB 匿名失效后的缺口）
+    "javtxt": "javtxt（中文标题/简介补充，免登录）",
 }
 
 # 🔴 自检：labels 必须覆盖 canon 序的每一个源，否则前端下拉会退化成裸源名

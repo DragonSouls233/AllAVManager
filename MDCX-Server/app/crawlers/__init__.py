@@ -62,6 +62,12 @@ from app.crawlers import chinese
 # 导入本次迁移新增爬虫
 from app.crawlers import dmm_api, missav_api, av123, myjav, javmost, javxx, javsb, javplace, javmenu, heyzo
 
+# LibreDMM 公开 API（2026-12-01 从 ref141-javinizer-go 实测接入，免登录字段齐全）
+from app.crawlers import libredmm
+
+# javtxt 中文补充源（2026-12-01 从 GitHub 搜索发现，免登录中文标题/简介）
+from app.crawlers import javtxt
+
 __all__ = [
     "BaseCrawler",
     "ScrapeResult",

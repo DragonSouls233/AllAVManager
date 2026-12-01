@@ -233,7 +233,10 @@ ENGLISH_FALLBACK_ORDER = ("javmost",)
 # 🔴 2026-10-08 实测重排：thejavdb 与 javdb_new 已进主力（素人 7/8、8/8），
 # 辅助序留给「能补特定字段」的源：freejavbt / javplace(plot 100%) /
 # avmoo(series 62%) / javdatabase / heyzo。javplace/avmoo 对素人 ≤1/8，因此排后。
-AUX_SOURCE_ORDER = ("freejavbt", "javplace", "avmoo", "javdatabase", "heyzo")
+# 🔴 2026-12-01 新增 libredmm（ref141-javinizer-go 发现）：公开 API 免登录，
+# 实测 MIDE-980/SSIS-001/ABP-998 全部命中，字段极全（标题/演员/厂牌/评分/封面/预览图）。
+# 排辅助序尾部观察，命中质量稳定后可上调。
+AUX_SOURCE_ORDER = ("freejavbt", "javplace", "avmoo", "javdatabase", "heyzo", "libredmm", "avbase", "javtxt")
 
 # --------------------------------------------------------------------------
 # 3b) 日本专属源（FANZA / DMM）—— 2026-10-05 实测结论
