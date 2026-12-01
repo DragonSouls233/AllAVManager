@@ -138,7 +138,20 @@ async def list_resume(
         .subquery()
     )
 
-    total = (await session.execute(select(func.count()).select_from(latest))).scalar_one() or 0
+    total = (
+        await session.execute(
+            select(func.count()).select_from(
+                # 🔴 2026-12-01：原先直接 count(latest)，而 latest 只读 play_history。
+                # 影片被删除（或换库/清理）后，它的播放记录还在表里 ⇒ 「继续观看」显示的
+                # 卡片数是对的（下面 stmt 有 INNER JOIN movies 过滤掉了），但 total 多算，
+                # 前端出现「共 N 条 / 只渲染出 M 条」且翻页翻到空页。
+                # 修法：统计口径与列表口径对齐 —— 同样 JOIN movies。
+                select(latest.c.movie_id)
+                .join(MovieModel, MovieModel.id == latest.c.movie_id)
+                .subquery()
+            )
+        )
+    ).scalar_one() or 0
 
     stmt = (
         select(PlayHistoryModel, MovieModel)
