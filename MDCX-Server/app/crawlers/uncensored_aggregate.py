@@ -251,14 +251,15 @@ class UncensoredAggregateCrawler(BaseCrawler):
         return result
 
     async def _scrape_javdb_generic(self, code: str) -> Optional[ScrapeResult]:
-        """JavDB 通用搜索兜底（匿名 App API，免登录、不绑定 IP）。
+        """JavDB 通用搜索兜底（登录态 App API，不绑定 IP）。
 
         原实现走 javdb_api_client（HMAC + 登录 Token），换节点即失效；
-        改为 javdb_app_client 匿名通道，与主爬虫 javdb.py 保持一致。
+        改为 javdb_app_client 通道，与主爬虫 javdb.py 保持一致。
+        2026-12-01：服务端已封死匿名通道 ⇒ 必须带登录态（配置 crawler.javdb_app_*）。
         """
         from datetime import datetime
-        from app.services.javdb_app_client import JavDBAppClient
-        client = JavDBAppClient()
+        from app.services.javdb_app_client import create_app_client_from_config
+        client = await create_app_client_from_config(health_check=False)
         try:
             movie = await client.search_movie(code, zone="uncensored")
             if movie and movie.title:
@@ -382,24 +383,102 @@ class HeyzoEnhancedCrawler(BaseCrawler):
 
 @register_crawler
 class OnePondoCrawler(BaseCrawler):
-    """1PONDO 专用爬虫（1pondo.tv 已关闭，实际使用 10musume.com）。"""
+    """1PONDO 专用爬虫。
+
+    🔴 2026-12-01 实测更新：1pondo.tv 官网**没有关闭**，其前端数据源
+    `/dyn/phpauto/movie_details/movie_id/<id>.json` 免登录可读（实测 112312_478、
+    092415_001 均 200，返回 MovieID/Title/ActressesJa/Duration/UCNAME/封面）。
+    旧注释「1pondo.tv 已关闭、改走 10musume.com HTML」是误判——直连会 SSL 失败，
+    但走内置 Xray 代理（1pondo.tv 已在白名单）正常。现在优先走官网 JSON（字段全、
+    标题/演员/时长是真的），失败再回退原 10musume HTML 老路径。
+    """
 
     name = "1pondo"
     display_name = "1Pondo"
     base_url = "https://www.10musume.com"
+    _JSON_BASE = "https://www.1pondo.tv"
+    _JSON_PATH = "/dyn/phpauto/movie_details/movie_id/{movie_id}.json"
 
     priority = CrawlerPriority.NORMAL
     supported_types = ["jav_uncensored"]
     supported_prefixes = ["1PONDO"]
-    description = "1Pondo 无码专用爬虫"
+    description = "1Pondo 无码专用爬虫（官网 JSON 优先）"
     language = "ja"
     requires_proxy = True
 
-    async def scrape(self, code: str) -> Optional[ScrapeResult]:
-        m = re.search(r"(\d{6,8})-(\d{2,5})", code)
-        if not m:
+    async def _scrape_json(self, code: str, movie_id_under: str) -> Optional[ScrapeResult]:
+        """走 1pondo.tv 官网 JSON。返回 MovieID 与请求不符/无标题即视为未命中。"""
+        import json as _json
+        url = self._JSON_BASE + self._JSON_PATH.format(movie_id=movie_id_under)
+        async with AsyncHttpClient(timeout=30, proxy=self._proxy) as client:
+            raw = await client.get_json(
+                url, headers={"User-Agent": _USER_AGENT, "Accept": "application/json"}, purpose="api"
+            )
+        if not isinstance(raw, dict):
             return None
-        movie_id = f"{m.group(1)}-{m.group(2)}"
+        # 官网答的是同一天发行的另一部片时，MovieID 对不上 ⇒ 一个字都不能用
+        if str(raw.get("MovieID") or "").strip() != movie_id_under:
+            return None
+        title = str(raw.get("Title") or "").strip()
+        if not title:
+            return None
+
+        result = ScrapeResult(
+            code=f"1PONDO-{movie_id_under}", title=title, source="1pondo",
+            source_url=f"{self._JSON_BASE}/movies/{movie_id_under}/",
+        )
+        result.studio = "一本道"
+        # 女优：日文名为身份写法，罗马字作 japanese_name 之外的 all_actors 补充
+        ja = [str(a).strip() for a in (raw.get("ActressesJa") or []) if str(a).strip()]
+        if not ja and str(raw.get("Actor") or "").strip():
+            ja = [str(raw.get("Actor")).strip()]
+        result.all_actors = list(ja)
+        result.actors = [ActorInfo(name=n, japanese_name=n) for n in ja]
+        # 官网按秒记时长，ScrapeResult.duration 是分钟
+        dur = raw.get("Duration")
+        if isinstance(dur, (int, float)) and dur > 0:
+            result.duration = round(dur / 60)
+        # Release 形如 2015-09-24
+        try:
+            result.release_date = parse_release_date(str(raw.get("Release") or ""))
+        except Exception:
+            pass
+        # UCNAME 是站内标签
+        tags = [str(t).strip() for t in (raw.get("UCNAME") or []) if str(t).strip()]
+        if tags:
+            result.genres = tags
+        desc = str(raw.get("Desc") or "").strip()
+        if desc:
+            result.plot = desc
+        # 封面：四个 Thumb 字段实测同址，按大到小取第一个
+        for field in ("ThumbUltra", "ThumbHigh", "ThumbMed", "ThumbLow", "MovieThumb"):
+            cov = str(raw.get(field) or "").strip()
+            if cov:
+                if cov.startswith("//"):
+                    cov = "https:" + cov
+                elif cov.startswith("/"):
+                    cov = self._JSON_BASE + cov
+                result.cover_url = cov
+                break
+        return result
+
+    async def scrape(self, code: str) -> Optional[ScrapeResult]:
+        # 番号两种写法：官网 JSON 用下划线（112312_478），10musume HTML 用连字符（112312-478）
+        mu = re.search(r"(\d{6,8})[-_](\d{2,5})", code)
+        if not mu:
+            return None
+        movie_id_under = f"{mu.group(1)}_{mu.group(2)}"
+
+        # 第一优先：官网 JSON（实测命中、字段真实）
+        try:
+            result = await self._scrape_json(code, movie_id_under)
+            if result is not None:
+                return result
+        except Exception as e:
+            logger.debug("1pondo JSON scrape failed for %s: %s", code, e)
+
+        # 回退：原 10musume HTML 老路径
+        movie_id = f"{mu.group(1)}-{mu.group(2)}"
         detail_url = f"{self.base_url}/moviepages/{movie_id}/index.html"
 
         async with AsyncHttpClient(timeout=30, proxy=self._proxy) as client:

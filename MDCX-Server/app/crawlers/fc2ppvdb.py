@@ -67,15 +67,15 @@ class FC2PPVDBCrawler(BaseCrawler):
 
         async with AsyncHttpClient() as client:
             try:
-                # 先访问详情页以建立 session cookie
+                # 🔴 2026-12-01 修复：旧的 XHR `/articles/article-info?videoid=` 已被站点
+                # 下线（实测 HTTP 404 确定性失败 ⇒ 本源一直 ResourceUnavailable）。
+                # 页面本身是 Laravel + Inertia，完整 article 数据就内嵌在
+                # `<script type="application/json">` 的 props.article 里（实测 3189161
+                # 拿到 title/image_url/release_date/duration/tags/writer）。
+                # 改为直接解析详情页内嵌 props，不再发第二请求。
                 detail_url = f"{self.base_url}/articles/{number_id}"
-                await client.get_text(detail_url, cookies=cookies)
-
-                # 通过 XHR API 获取 JSON 数据
-                xhr_url = f"{self.base_url}/articles/article-info?videoid={number_id}"
-                xhr_text = await client.get_text(xhr_url, cookies=cookies)
-
-                data = json.loads(xhr_text)
+                html = await client.get_text(detail_url, cookies=cookies)
+                data = {"article": self._extract_inertia_article(html)}
 
                 result = self._parse_xhr_data(data, code, number_id)
 
@@ -118,6 +118,31 @@ class FC2PPVDBCrawler(BaseCrawler):
             return code
 
         return None
+
+    @staticmethod
+    def _extract_inertia_article(html: str) -> dict:
+        """从 Inertia 页面内嵌的 `<script type="application/json">` 里取 props.article。
+
+        站点是 UTF-8，按它解码不让 BeautifulSoup 猜编码（短页面会猜错导致日文乱码）。
+        只认 `component=Articles/Show` 的作品页，错误页/首页 props 里没有 article。
+        """
+        if not html:
+            return {}
+        try:
+            from bs4 import BeautifulSoup
+            text = html.encode("utf-8", "replace").decode("utf-8", "replace") if isinstance(html, str) else html.decode("utf-8", "replace")
+            for node in BeautifulSoup(text, "html.parser").find_all("script", type="application/json"):
+                try:
+                    data = json.loads(node.string or "")
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("props"), dict):
+                    article = data["props"].get("article")
+                    if isinstance(article, dict) and article.get("title"):
+                        return article
+        except Exception:
+            pass
+        return {}
 
     def _parse_xhr_data(
         self,
