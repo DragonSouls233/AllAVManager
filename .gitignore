@@ -52,6 +52,8 @@ webhooks.json
 
 # 备份 / 压缩包 / 数据库（含用户数据的运行时产物）
 *.bak
+# 部署/改造时按批次留的增量备份（如 xxx.py.bak_login / .bak_javtxt），不入库
+*.bak_*
 *.backup
 *.tmp
 *.temp
