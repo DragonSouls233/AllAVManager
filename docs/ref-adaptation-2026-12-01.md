@@ -27,17 +27,31 @@
 - 修法：`total` 用同一 JOIN 口径统计。
 - 回归：`tests/test_viewing_resume_2026-12-01.py`（3 部片删 1 部 → total 必须是 2）。
 
+### 2. 演员库「卡片 / 表格」双视图 + 可排序（来自 peach 0.64 索引页）
+
+- 位置：`src/views/pornhub/Actors.vue`
+- 动机：演员上千时卡片网格翻页效率低；表格一屏 50 行，可按作品数 / 名字 / 入库时间排序
+  （后端 `/pornhub/actors` 的 `sort_by/sort_dir` 白名单早就支持，只是前端没用）。
+- 细节：视图选择记在 `localStorage`；双击行也能进详情；表格行直接给「主页」外链。
+
+### 3. 影片库多选 + 批量改字段（来自 mdcz v0.23.0）
+
+- 后端：`PATCH /api/v1/pornhub/movies/batch-update`（`pornhub_routes.py`）
+  - 白名单 `_BATCH_EDITABLE`：series / studio / maker / director / release_date / genre / uploader；
+  - 单次 ≤ 500 部；`value` 传空串 = 清空该字段；只改这一个字段，不动 code/cover/file_path。
+- 前端：`src/views/pornhub/Movies.vue` 工具栏「多选」→ 点卡片选中 / 全选本页 →
+  「批量改字段」弹窗选字段 + 填新值。
+- 动机：8 万部影片逐部进详情页改不现实，做一次「统一改片商」几乎不可行。
+
 ## 三、可移植但未做（按性价比排序）
 
-1. **演员库表格视图 + 可排序索引**（peach #947）—— `views/pornhub/Actors.vue` 只有卡片网格；
-   演员数上千时卡片翻页效率低。后端 `/pornhub/actors` 已支持 `sort_by/sort_dir`，纯前端工作量。
-2. **批量改一个字段**（mdcz）—— 选中多部影片，统一改 `series/studio/release_date` 等；
-   目前只能逐部编辑。需要新增 `PATCH /movies/batch` + 前端多选。
-3. **播放器悬停预览**（JavBoss #462）—— 列表 hover 播放 3 秒预览；我们已有
+1. **播放器悬停预览**（JavBoss #462）—— 列表 hover 播放 3 秒预览；我们已有
    `previews` 服务与 `trailer_url`，可直接复用。
-4. **片库随机排序**（amane #888）—— `order_by=random`，一行后端 + 一个下拉项。
-5. **失败来源单独重试**（peach #905）—— 批量刮削里某源失败时只重试该源，保留其它源结果；
+2. **片库随机排序**（amane #888）—— `order_by=random`，一行后端 + 一个下拉项。
+3. **失败来源单独重试**（peach #905）—— 批量刮削里某源失败时只重试该源，保留其它源结果；
    我们的 `batch_scrape` 目前是整片重试。
+4. **NFO 增量保存**（mdcz）—— 编辑器只写被改过的字段，避免冲掉其它软件写入的节点；
+   需要先确认现有 NFO 保存链路是否整文件重写。
 
 ## 四、明确不适配
 
