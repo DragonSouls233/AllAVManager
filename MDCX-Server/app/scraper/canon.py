@@ -237,7 +237,10 @@ ENGLISH_FALLBACK_ORDER = ("javmost",)
 # 实测 MIDE-980/SSIS-001/ABP-998 全部命中，字段极全（标题/演员/厂牌/评分/封面/预览图）。
 # 排辅助序尾部观察，命中质量稳定后可上调。
 AUX_SOURCE_ORDER = (
-    "freejavbt", "javplace", "avmoo", "javdatabase", "heyzo",
+    # 🔴 2026-12-01 移除 javplace：整站 ReadTimeout（25s 仍无响应），此前已是 CF 403 +
+    #    JS 混淆页。留在辅助序里只会让每个未命中的片白等超时，已同时加入
+    #    provider.DISABLED_CRAWLERS。
+    "freejavbt", "avmoo", "javdatabase", "heyzo",
     "libredmm", "avbase", "javtxt",
     # 2026-12-01：javarchive（模糊搜索需精确校验，含泄漏/无码版本，补剧照与厂牌）
     #             avfan（最低优先级，站内存在标题错配，只补封面/剧照/预告片）

@@ -148,8 +148,9 @@ SOURCE_CAPABILITIES: dict[str, set[SourceCapability]] = {
         SourceCapability.MOVIE, SourceCapability.PERFORMER,
         SourceCapability.GENRES,
     },
-    # javplace：实测**真正给 plot** 的少数源之一（与 thejavdb 并列），
-    # 演员/类型也有 ⇒ MOVIE+PERFORMER+PLOT+GENRES。
+    # javplace：2026-12-01 实测整站 ReadTimeout（已死源，见 provider.DISABLED_CRAWLERS
+    # 与 canon.AUX_SOURCE_ORDER 的移除说明）。能力声明保留仅作历史记录，
+    # 因它已不在任何源序里，prioritize_sources 不会选中它。
     "javplace": {
         SourceCapability.MOVIE, SourceCapability.PERFORMER,
         SourceCapability.PLOT, SourceCapability.GENRES,

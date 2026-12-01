@@ -57,6 +57,10 @@ DISABLED_CRAWLERS: set[str] = {
     "airav_cc",     # airav.io → 403
     "gachi",        # www.gachinet.com → 代理无法解析
     "t28",          # www.t28-tokyo.com → 代理无法解析
+    # 🔴 2026-12-01 实测：javplace 整站 ReadTimeout（25s 无响应，直连/代理都不通），
+    #   此前是 CF 403 + 搜索页只有 JS 混淆页。留在辅助序里等于每部未命中的片白等超时，
+    #   已从 canon.AUX_SOURCE_ORDER 移除并在此禁用。
+    "javplace",     # javplace.com → ReadTimeout（已死源）
     # 🔴 2026-10-05 实测：`dmm`（旧 GraphQL）的两个端点都已废：
     #   - `api.fanza.xyz` → DNS 完全无法解析（getaddrinfo failed）
     #   - `api.dmm.com`   → 域名活着，但**全站 404**（`/graphql` 也返回
