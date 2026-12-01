@@ -244,7 +244,7 @@ AUX_SOURCE_ORDER = (
     "libredmm", "avbase", "javtxt",
     # 2026-12-01：javarchive（模糊搜索需精确校验，含泄漏/无码版本，补剧照与厂牌）
     #             avfan（最低优先级，站内存在标题错配，只补封面/剧照/预告片）
-    "javarchive", "avfan",
+    "javarchive", "avwho", "avfan",
 )
 
 # --------------------------------------------------------------------------

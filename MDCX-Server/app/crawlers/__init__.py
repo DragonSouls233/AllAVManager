@@ -72,6 +72,9 @@ from app.crawlers import javtxt
 # 🔴 avfan 站内存在标题与演员错配，只当最低优先级补位（详见文件头注释）
 from app.crawlers import javarchive, avfan
 
+# avwho（2026-12-01 从 ref190-miyabi 移植）：/product/{code} 直连，ld+json 权威演员表 + 竖版海报
+from app.crawlers import avwho
+
 __all__ = [
     "BaseCrawler",
     "ScrapeResult",

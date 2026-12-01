@@ -60,6 +60,8 @@ SOURCE_LABELS: dict[str, str] = {
     # 2026-12-01 新增（ref43 移植）：javarchive 片库补位；avfan 最低优先级补位
     "javarchive": "JavArchive（补位：剧照/厂牌/泄漏版本，搜索需精确校验）",
     "avfan": "AVFan（最低优先级补位：封面/剧照/预告片，站内标题有错配）",
+    # 2026-12-01 新增（ref190 移植）：avwho 直连 ld+json，权威演员表 + 竖版海报
+    "avwho": "AVWho（权威演员表 + 竖版海报，仅支持有码非 FC2/HEYZO）",
 }
 
 # 🔴 自检：labels 必须覆盖 canon 序的每一个源，否则前端下拉会退化成裸源名

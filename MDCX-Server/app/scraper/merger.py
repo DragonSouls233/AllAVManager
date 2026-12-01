@@ -252,6 +252,8 @@ class MergeConfig:
                 "javtxt": 30,
                 # javarchive：片库补位，字段可靠但站点不含简介；排在中文源之后
                 "javarchive": 55,
+                # avwho：直连 ld+json，演员表权威但字段少（无时长/类型/简介），作补位
+                "avwho": 50,
                 # 🔴 avfan：站内存在标题/演员错配（实测 SSIS-001），只当最低优先级补位，
                 # 数值接近兜底 100，确保任何时候都不抢主源
                 "avfan": 95,
@@ -356,6 +358,7 @@ class MergeConfig:
                     "javdb": 5, "javbus": 10, "avmoo": 8, "airav": 20,
                     "javtxt": 28,  # 中文源兜底：低于 avmoo/javdb，高于 airav 之外的兜底
                     "javarchive": 45,  # 标题可靠（已剥番号/演员后缀）
+                    "avwho": 38,       # 标题来自站点 name（个别片有前缀缺失，低于 javdb/javbus）
                     "avfan": 90,       # 站内标题有错配，几乎不参与竞争
                 },
                 # ---- 厂商 / 厂牌：官方厂商源最权威 ----
@@ -402,6 +405,8 @@ class MergeConfig:
                 },
                 # ---- 演员：官方/结构化源的演员表最完整 ----
                 "actors": {
+                    # avwho 实测演员表准确（SSIS-001 两位都对），作并列最优先的演员来源
+                    "avwho": 6,
                     "javdb": 5, "javlibrary": 10, "dmm": 12,
                     "pornhub": 20, "theporndb": 20,
                 },
