@@ -8,10 +8,14 @@
 
 来源: javinizer/javinizer-go ref141 internal/scraper/libredmm/libredmm.go
   - buildMovieAPIURL: {base}/api/v1/movies/{code}
-失效信号: HTTP 非 200 / 响应缺 movie 字段 / 持续超时
+  - pollMovieCtx: 202「处理中」按 retry-after 轮询；works 消歧（movie 为空但有 works 时
+    取首个 work code 重取一次）；404=不存在；502=源站临时不可用；其余非 200 视为错误。
+失效信号: 持续 404 / 响应缺 movie 字段 / 持续超时
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from datetime import date
 from typing import Optional
@@ -24,6 +28,9 @@ from app.utils.http_client import AsyncHttpClient
 logger = logging.getLogger(__name__)
 
 API_BASE = "https://www.libredmm.com/api/v1"
+# 202「处理中」最多轮询次数与默认等待（源站会带 retry-after，缺失时用默认值）
+POLL_MAX_ATTEMPTS = 3
+POLL_WAIT_DEFAULT = 2.0
 
 LIBREDMM_META = {
     "source_repo": "javinizer/javinizer-go (ref141)",
@@ -43,6 +50,26 @@ def _parse_date(s: Optional[str]) -> Optional[date]:
         except (ValueError, TypeError):
             continue
     return None
+
+
+def _retry_after_seconds(resp, default: float) -> float:
+    """解析 retry-after（秒数形式），缺失/非法用默认值，封顶 10s 避免拖死整个刮削。"""
+    try:
+        raw = (getattr(resp, "headers", {}) or {}).get("retry-after")
+        val = float(str(raw).strip()) if raw else default
+    except (TypeError, ValueError):
+        val = default
+    return max(0.5, min(val, 10.0))
+
+
+def _preferred_work_code(data: dict) -> str:
+    """works 消歧：取首个非空 code（对应 ref141 selectPreferredWorkCode）。"""
+    for w in (data.get("works") or []):
+        if isinstance(w, dict):
+            c = str(w.get("code") or "").strip()
+            if c:
+                return c
+    return ""
 
 
 @register_crawler
@@ -65,23 +92,12 @@ class LibreDmmCrawler(BaseCrawler):
             return None
         url = f"{API_BASE}/movies/{code}"
         client = (ctx.http_client if ctx and ctx.http_client is not None else None)
-        try:
-            async def _fetch(c):
-                return await c.get_text(url, headers={"Accept": "application/json"})
-
-            if client is not None:
-                text = await _fetch(client)
-            else:
-                async with AsyncHttpClient() as own:
-                    text = await _fetch(own)
-            import json
-            data = json.loads(text)
-        except ResourceUnavailable:
-            raise
-        except Exception as e:
-            # 404 / 反爬 / 网络错误统一当源不可用（不喂熔断，同 PH 口径）
-            logger.debug("LibreDMM %s 请求失败: %s", code, e)
-            raise ResourceUnavailable("libredmm:unavailable", kind="not_found")
+        if client is not None:
+            data = await self._fetch_movie_payload(client, url, code)
+        else:
+            # 自建客户端必须走 async with（init_session 在 __aenter__ 里做）
+            async with AsyncHttpClient() as own:
+                data = await self._fetch_movie_payload(own, url, code)
 
         movie = data.get("movie") if isinstance(data, dict) else None
         if not movie or not movie.get("title"):
@@ -128,6 +144,57 @@ class LibreDmmCrawler(BaseCrawler):
             sample_images=[str(u) for u in sample_images if u],
             raw_data={"source": "libredmm", "code": code, "work_anchor": movie.get("work_anchor")},
         )
+
+    async def _fetch_movie_payload(self, client, url: str, code: str) -> dict:
+        """取 movie JSON，处理 202 轮询与 works 消歧。
+
+        状态码语义（对齐 ref141 pollMovieCtx）：
+        - 200：正常，返回 JSON（可能含 movie 或仅 works）
+        - 202：源站在处理，按 retry-after 等待后重试，最多 POLL_MAX_ATTEMPTS 次
+        - 404：该番号不存在 ⇒ ResourceUnavailable(not_found)（确定性，不喂熔断）
+        - 其它 4xx（403/429 等）/5xx/网络错误：**可重试错误，原样抛出**
+          （绝不能归成 not_found，否则会把限流/宕机误判为「源不收录」）
+        """
+        target = url
+        disambiguated = False
+        for attempt in range(1, POLL_MAX_ATTEMPTS + 1):
+            try:
+                resp = await client.get(target, headers={"Accept": "application/json"})
+            except Exception as e:  # noqa: BLE001
+                msg = str(e)
+                if "HTTP 404" in msg:
+                    raise ResourceUnavailable("libredmm:not_found", kind="not_found") from e
+                # 403/429/5xx/超时等：可重试，交给上层与熔断器判断
+                logger.debug("LibreDMM %s 请求异常（可重试）: %s", code, msg[:120])
+                raise
+
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status == 202:
+                if attempt >= POLL_MAX_ATTEMPTS:
+                    raise RuntimeError(f"libredmm 仍在处理中（202，{code}，已轮询 {attempt} 次）")
+                wait = _retry_after_seconds(resp, POLL_WAIT_DEFAULT)
+                logger.debug("LibreDMM %s 处理中(202)，%.1fs 后重试", code, wait)
+                await asyncio.sleep(wait)
+                continue
+
+            try:
+                data = json.loads(resp.text or "{}")
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"libredmm 响应非 JSON（{code}）: {e}") from e
+            if not isinstance(data, dict):
+                raise RuntimeError(f"libredmm 响应结构异常（{code}）")
+
+            # works 消歧：movie 缺失但有 works 候选时，取首个 work code 重取一次
+            if not (data.get("movie") or {}).get("title") and not disambiguated:
+                work_code = _preferred_work_code(data)
+                if work_code and work_code.upper() != code.upper():
+                    disambiguated = True
+                    target = f"{API_BASE}/movies/{work_code}"
+                    logger.debug("LibreDMM %s → works 消歧重取 %s", code, work_code)
+                    continue
+            return data
+
+        raise RuntimeError(f"libredmm 轮询未完成（{code}）")
 
     async def search(self, keyword: str) -> list[ScrapeResult]:
         # 精确番号 API；搜索用同端点（libredmm 也接受 pseudo_code）
