@@ -2508,3 +2508,153 @@ async def api_download_video(viewkey: str, data: Optional[dict] = None):
     if not result:
         raise HTTPException(status_code=404, detail="下载失败")
     return {"status": "ok", "file_path": result}
+
+
+# ========== 榜单（HotMap）==========
+#
+# 对应前端「PORNHub · 榜单」页：顶部模式/性别/窗口切换 + 矩形树图。
+# 数据来自 pornhub_hotmap 服务（每日快照），与演员表解耦：
+# 抓榜单不会新增/修改 actors，也不会影响本地作品计数。
+
+
+@router.get("/hotmap/status")
+async def hotmap_status():
+    """榜单数据概览：有哪几天的快照、各多少条、最近一次抓取结果。"""
+    try:
+        from app.services.pornhub_hotmap import get_status
+        return await get_status()
+    except Exception as e:
+        logger.exception("hotmap status 失败")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/hotmap/board")
+async def hotmap_board(
+    mode: str = Query("rising", description="rising / gems / celebs"),
+    gender: str = Query("female", description="female / male"),
+    window: str = Query("1d", description="1d / 7d / 30d"),
+):
+    """算一份榜单：分档 + 增速 + 百分位。"""
+    from app.services.pornhub_hotmap import MODES, WINDOWS, GENDERS, build_board
+
+    if mode not in MODES:
+        raise HTTPException(status_code=400, detail=f"mode 必须是 {list(MODES)} 之一")
+    if window not in WINDOWS:
+        raise HTTPException(status_code=400, detail=f"window 必须是 {list(WINDOWS)} 之一")
+    if gender not in GENDERS:
+        raise HTTPException(status_code=400, detail=f"gender 必须是 {list(GENDERS)} 之一")
+    try:
+        return await build_board(mode=mode, gender=gender, window=window)
+    except Exception as e:
+        logger.exception("hotmap board 失败")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/hotmap/refresh")
+async def hotmap_refresh(
+    background_tasks: BackgroundTasks,
+    gender: str = Query("female", description="female / male"),
+    limit: int = Query(100, ge=1, le=500, description="抓多少个演员（每人一次请求，建议 ≤100）"),
+):
+    """后台抓一轮榜单快照。
+
+    ⚠️ 串行 + 1.2s 限速：limit=100 约 3-5 分钟。抓取进度看服务日志
+    `[hotmap] 完成 ...` 或 `GET /hotmap/status` 里的 last_run。
+    """
+    from app.services.pornhub_hotmap import GENDERS, refresh_hotmap
+
+    if gender not in GENDERS:
+        raise HTTPException(status_code=400, detail=f"gender 必须是 {list(GENDERS)} 之一")
+
+    async def _run():
+        try:
+            await refresh_hotmap(gender=gender, limit=limit)
+        except Exception:
+            logger.exception("hotmap 后台抓取失败")
+
+    background_tasks.add_task(_run)
+    return {
+        "status": "started",
+        "message": f"已开始抓取 {gender} 榜单前 {limit} 位（后台进行，约 {max(1, limit // 30)} 分钟）",
+    }
+
+
+@router.get("/hotmap/performer/{slug}")
+async def hotmap_performer(slug: str):
+    """单个演员的播放量历史（前端抽屉画走势用）。"""
+    try:
+        from app.services.pornhub_hotmap import get_performer_history
+        return await get_performer_history(slug)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/hotmap/import")
+async def hotmap_import(payload: dict):
+    """导入外部榜单快照（兼容 hotmap.cam/data.json 的行格式）。
+
+    body: {"rows": [{snapshot_date, slug, name, total_views, rank, gender}], "source": "..."}
+    """
+    rows = (payload or {}).get("rows") or []
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=400, detail="rows 必须是数组")
+    try:
+        from app.services.pornhub_hotmap import import_rows
+        return await import_rows(rows, source=(payload or {}).get("source") or "hotmap.cam")
+    except Exception as e:
+        logger.exception("hotmap import 失败")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ========== 演员主页 URL 整改 ==========
+
+
+@router.post("/actors/verify-urls")
+async def verify_actor_urls(
+    dry_run: bool = Query(True, description="true 只出方案不写库"),
+    limit: int = Query(0, ge=0, le=20000, description="0 = 全部"),
+):
+    """批量规范化演员主页 URL（离线判定，不发网络请求）。
+
+    处理四类问题：非 pornhub 域名、含空格/大写的 slug、外部库防重名尾号、
+    空 URL。`dry_run=false` 才会写库（只改 profile_url + 置 pending）。
+    """
+    from sqlalchemy import select
+    from app.db.pornhub_models import PornhubActor
+    from app.services.pornhub_actor_urlfix import plan_fix
+
+    db = get_pornhub_db()
+    session = await db.get_session()
+    try:
+        stmt = select(PornhubActor.id, PornhubActor.name, PornhubActor.profile_url)
+        if limit:
+            stmt = stmt.limit(limit)
+        rows = (await session.execute(stmt)).all()
+        actors = [{"id": r[0], "name": r[1], "profile_url": r[2]} for r in rows]
+        plan = plan_fix(actors)
+
+        if not dry_run and plan["changes"]:
+            by_id = {c["id"]: c for c in plan["changes"]}
+            objs = (await session.execute(
+                select(PornhubActor).where(PornhubActor.id.in_(list(by_id)))
+            )).scalars().all()
+            for actor in objs:
+                change = by_id.get(actor.id)
+                if not change:
+                    continue
+                actor.profile_url = change["new_url"] or None
+                actor.profile_status = "pending" if change["new_url"] else "failed"
+            await session.commit()
+
+        return {
+            "dry_run": dry_run,
+            "applied": 0 if dry_run else len(plan["changes"]),
+            "stats": plan["stats"],
+            "reasons": plan["reasons"],
+            # 只回前 200 条明细，前端表格够看，避免 600+ 行响应体
+            "changes": plan["changes"][:200],
+            "changes_total": len(plan["changes"]),
+        }
+    finally:
+        await session.close()
+

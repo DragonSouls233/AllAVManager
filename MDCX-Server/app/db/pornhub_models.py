@@ -3,7 +3,9 @@ Pornhub 模块数据模型 (pornhub.db)
 """
 from datetime import datetime
 
-from sqlalchemy import Float, Integer, String, Text
+from sqlalchemy import (
+    BigInteger, DateTime, Float, Integer, String, Text, UniqueConstraint,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class PORNHUB_BASE(DeclarativeBase):
@@ -145,3 +147,38 @@ Series.studio = _rel(Studio, foreign_keys=[Series.studio_id])
 # --- ActorSubscription / SeriesSubscription ---
 ActorSubscription.actor = _rel(PornhubActor, foreign_keys=[ActorSubscription.actor_id])
 SeriesSubscription.series = _rel(Series, foreign_keys=[SeriesSubscription.series_id])
+
+
+# ===== 榜单（HotMap）=====
+# 独立于演员表：榜单是 PornHub 官方 top 榜的每日快照，只读外部数据，不参与本地作品计数。
+# 表由 ModuleDatabase.init() 的 create_all 自动创建（模块库新表无需手写迁移）。
+
+class HotmapSnapshot(PORNHUB_BASE):
+    """PornHub 榜单每日快照（每个 slug 每人每天一行）。"""
+    __tablename__ = "hotmap_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    snapshot_date: Mapped[str] = mapped_column(String(10), index=True)   # YYYY-MM-DD
+    slug: Mapped[str] = mapped_column(String(160), index=True)
+    name: Mapped[str | None] = mapped_column(String(240))
+    gender: Mapped[str | None] = mapped_column(String(10), index=True)   # female / male
+    rank: Mapped[int | None] = mapped_column(Integer)                    # 榜单名次（1 起）
+    total_views: Mapped[int | None] = mapped_column(BigInteger)          # 累计播放量
+    photo_url: Mapped[str | None] = mapped_column(String(600))
+    country: Mapped[str | None] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+    __table_args__ = (
+        UniqueConstraint("snapshot_date", "slug", "gender", name="uq_hotmap_day_slug"),
+    )
+
+
+class HotmapMeta(PORNHUB_BASE):
+    """榜单运行元数据（最近一次抓取结果 / 数据来源）。"""
+    __tablename__ = "hotmap_meta"
+
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.now, onupdate=datetime.now,
+    )
