@@ -236,7 +236,13 @@ ENGLISH_FALLBACK_ORDER = ("javmost",)
 # 🔴 2026-12-01 新增 libredmm（ref141-javinizer-go 发现）：公开 API 免登录，
 # 实测 MIDE-980/SSIS-001/ABP-998 全部命中，字段极全（标题/演员/厂牌/评分/封面/预览图）。
 # 排辅助序尾部观察，命中质量稳定后可上调。
-AUX_SOURCE_ORDER = ("freejavbt", "javplace", "avmoo", "javdatabase", "heyzo", "libredmm", "avbase", "javtxt")
+AUX_SOURCE_ORDER = (
+    "freejavbt", "javplace", "avmoo", "javdatabase", "heyzo",
+    "libredmm", "avbase", "javtxt",
+    # 2026-12-01：javarchive（模糊搜索需精确校验，含泄漏/无码版本，补剧照与厂牌）
+    #             avfan（最低优先级，站内存在标题错配，只补封面/剧照/预告片）
+    "javarchive", "avfan",
+)
 
 # --------------------------------------------------------------------------
 # 3b) 日本专属源（FANZA / DMM）—— 2026-10-05 实测结论

@@ -144,6 +144,10 @@ def make_javdb_switcher() -> DomainSwitcher:
             "https://javdb.live",
             "https://javdb.org",
             "https://javdb368.com",
+            # 2026-12-01 补：官方公告的新号段（ref213 v5.16.12）
+            # jav.app 只是 912B 的 SPA 空壳（HTML 抓不到内容），不放进候选，避免被误判为可用线路
+            "https://javdb581.com",
+            "https://javdb582.com",
         ],
     )
 

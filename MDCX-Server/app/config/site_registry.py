@@ -904,6 +904,9 @@ JAV_SITES = {
             "https://javdb40.com", "https://javdb.live", "https://javdb5.com",
             "https://javdb30.com", "https://javdb33.com",
             "https://javdb.org", "https://javdb368.com",
+            # 2026-12-01 补：官方公告的新号段（ref213 v5.16.12）
+            # jav.app 是 SPA 空壳（HTML 无内容），不加
+            "https://javdb581.com", "https://javdb582.com",
         ],
         "type": "database",
         "supports_scrape": True,

@@ -68,6 +68,10 @@ from app.crawlers import libredmm
 # javtxt 中文补充源（2026-12-01 从 GitHub 搜索发现，免登录中文标题/简介）
 from app.crawlers import javtxt
 
+# javarchive / avfan（2026-12-01 从 ref43-Hazard804-mdcx 移植，实测 MIDE-980/SSIS-001/ABP-998）
+# 🔴 avfan 站内存在标题与演员错配，只当最低优先级补位（详见文件头注释）
+from app.crawlers import javarchive, avfan
+
 __all__ = [
     "BaseCrawler",
     "ScrapeResult",

@@ -250,6 +250,11 @@ class MergeConfig:
                 # javtxt 免登录补中文标题/简介，优先级低于 avmoo(15)/javdb(10)，
                 # 保证主力源有中文时不抢；主力源无中文时才由它兜底。
                 "javtxt": 30,
+                # javarchive：片库补位，字段可靠但站点不含简介；排在中文源之后
+                "javarchive": 55,
+                # 🔴 avfan：站内存在标题/演员错配（实测 SSIS-001），只当最低优先级补位，
+                # 数值接近兜底 100，确保任何时候都不抢主源
+                "avfan": 95,
             }
         if self.tag_source_priority is None:
             # 标签来源优先级（数字越小越优先用于标签排序）
@@ -350,6 +355,8 @@ class MergeConfig:
                     "pornhub": 60, "pornhub_api": 5,
                     "javdb": 5, "javbus": 10, "avmoo": 8, "airav": 20,
                     "javtxt": 28,  # 中文源兜底：低于 avmoo/javdb，高于 airav 之外的兜底
+                    "javarchive": 45,  # 标题可靠（已剥番号/演员后缀）
+                    "avfan": 90,       # 站内标题有错配，几乎不参与竞争
                 },
                 # ---- 厂商 / 厂牌：官方厂商源最权威 ----
                 # 聚合站会把 "S1 NO.1 STYLE" 之类简写或译名当成厂商名。
@@ -391,6 +398,7 @@ class MergeConfig:
                     "fc2": 8, "fc2ppvdb": 15,
                     "pornhub": 30, "javbus": 25,
                     "javtxt": 20,  # 中文简介兜底：低于 javdb/avmoo，高于日文源
+                    "avfan": 60,   # 有中文简介，但条目可能错配 ⇒ 只在完全没简介时兜底
                 },
                 # ---- 演员：官方/结构化源的演员表最完整 ----
                 "actors": {

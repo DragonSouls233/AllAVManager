@@ -57,6 +57,9 @@ SOURCE_LABELS: dict[str, str] = {
     "avbase": "Avbase（辅助补位，走代理）",
     # 2026-12-01 新增：javtxt 中文补充（免登录，补中文标题/简介，JavDB 匿名失效后的缺口）
     "javtxt": "javtxt（中文标题/简介补充，免登录）",
+    # 2026-12-01 新增（ref43 移植）：javarchive 片库补位；avfan 最低优先级补位
+    "javarchive": "JavArchive（补位：剧照/厂牌/泄漏版本，搜索需精确校验）",
+    "avfan": "AVFan（最低优先级补位：封面/剧照/预告片，站内标题有错配）",
 }
 
 # 🔴 自检：labels 必须覆盖 canon 序的每一个源，否则前端下拉会退化成裸源名
