@@ -193,8 +193,9 @@ class JavDBCrawler(BaseCrawler):
         返回元数据 + 磁力列表（javdb.py 原本不抓磁力，这里一并补上）。
         """
         try:
-            from app.services.javdb_app_client import JavDBAppClient
-            client = JavDBAppClient()
+            # 2026-12-01：服务端已封死匿名通道，必须走登录态（配置 crawler.javdb_app_*）
+            from app.services.javdb_app_client import create_app_client_from_config
+            client = await create_app_client_from_config(health_check=False)
             try:
                 mv = await client.search_movie(code, zone=zone)
                 if not mv:

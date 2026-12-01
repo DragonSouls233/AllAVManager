@@ -62,11 +62,19 @@ async def fetch_censored_actor_index(max_pages: int = 100, proxy: str | None = N
     """
     # ── 主通道：匿名 App API ──
     try:
-        from app.services.javdb_app_client import JavDBAppClient, create_app_client_from_config
+        from app.services.javdb_app_client import (
+            JavDBAppClient,
+            _read_app_creds,
+            create_app_client_from_config,
+        )
         if proxy:
-            client = JavDBAppClient(proxy=proxy)
+            # 指定了出口代理时手工构造，但必须带上登录凭据（匿名已被服务端拒绝）
+            _tok, _usr, _pwd = _read_app_creds()
+            client = JavDBAppClient(
+                proxy=proxy, username=_usr, password=_pwd, token=_tok,
+            )
         else:
-            client = await create_app_client_from_config()
+            client = await create_app_client_from_config(health_check=False)
         try:
             index = await client.fetch_actor_index(zone="censored", max_pages=max_pages)
         finally:

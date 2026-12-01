@@ -1,7 +1,18 @@
-"""JavDB 匿名 App JSON API 客户端（绕 Cloudflare 抓磁力）。
+"""JavDB App JSON API 客户端（登录态，绕 Cloudflare 抓元数据/磁力）。
 
-来源：逆向 javdb-cli（Go）的 jdsignature 匿名签名方案。
-- 不需要登录 Cookie / Token，直接返回 JSON，天然绕过 Cloudflare 5秒盾 / Turnstile。
+================================================================================
+🔴 2026-12-01 重要变更：**服务端已封死匿名通道**
+- 匿名（不带 Bearer）调用 search/detail/magnets 一律返回
+  `{"success":0,"action":"JWTVerificationError","message":"請登錄帳號"}`。
+- 因此本客户端改为**登录态**：POST /api/v1/sessions（form: 公共参数 + 账号密码）
+  换 JWT，之后所有请求带 `authorization: Bearer <token>`。
+- 凭据来源：config.yaml `crawler.javdb_app_token` 或 `javdb_app_username/password`
+  （用户 2026-12-01 注册了专用登录号，避免主号被风控）。
+- token 缓存：进程内 `_PROCESS_TOKEN` → `data/javdb_app_token.json` → 账号登录，
+  只在鉴权失效（JWTVerificationError 等）时重登一次，避免高频登录触发风控。
+================================================================================
+
+来源：逆向 javdb-cli（Go）的 jdsignature 签名 + auth endpoint。
 - Host: https://jdforrepam.com （App 镜像域名）
 - 签名：jdsignature = f"{ts}.{SUFFIX}.{md5(str(ts) + PREFIX)}"
 - 每个请求必须带全套 public query 参数（app_channel/app_version/platform/device_uuid...），否则服务端返回 ParameterInvalid。
@@ -14,6 +25,7 @@
 本地副本:   G:\\MDCX\\.references\\MDCX-Project-Reference\\ref15-javdb-cli   (submodule, v0.7.2)
             ├── internal/javdb/appapi/endpoint/route/decrypt.go  ← backup_domains 解密
             ├── internal/javdb/appapi/endpoint/route/selector.go ← 自动选线
+            ├── internal/javdb/appapi/endpoint/auth/auth.go      ← 登录 POST /api/v1/sessions
             ├── sdk/reversesearch.go                             ← 以图搜番
             └── internal/javdb/appapi/endpoint/magnets/magnets.go← 磁力排序
 App 镜像:   https://jdforrepam.com
@@ -22,18 +34,22 @@ App 镜像:   https://jdforrepam.com
             但 jdforrepam.com 服务端仍接受 v1.9.28 签名（2026-08 实测通过）。
             何时更新？当 check_command_hint 失败、API 持续返回 ParameterInvalid。
 失效信号:   所有 API 调用持续返回 ParameterInvalid / success:false
-替代方案:   走 javdb_api_client.py (api.javdb.com, 需登录) 或 HTML 爬虫降级
+            （若是 JWTVerificationError = 登录态失效，会自动重登一次；
+              账号被风控/封禁才是真失效，需换号）
+替代方案:   走 HTML 爬虫降级（javdb.py 内已有）
 ================================================================================
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
@@ -89,6 +105,77 @@ _USER_AGENT = "Dart/3.4 (dart:io)"
 _APP_VERSION = "1.9.28"
 _APP_VERSION_NUMBER = "10928"
 _LANG = "en"
+
+# --- 登录态（2026-12-01）------------------------------------------------------
+# 服务端已封死匿名通道：search/detail/magnets 不带 Bearer 一律
+# `{"success":0,"action":"JWTVerificationError","message":"請登錄帳號"}`。
+# 登录端点（逆向自 ref15-javdb-cli internal/javdb/appapi/endpoint/auth/auth.go）：
+#   POST /api/v1/sessions  form: 公共参数 + username + password
+#   → data.token（JWT，无 exp claim，服务端可随时失效）
+# 之后所有请求带 header `authorization: Bearer <token>`。
+_LOGIN_PATH = "/api/v1/sessions"
+# 命中这些 action 视为登录态失效 ⇒ 清 token 重登一次
+_AUTH_ERROR_ACTIONS = {
+    "JWTVerificationError",
+    "Unauthorized",
+    "TokenExpired",
+    "TokenInvalid",
+    "LoginRequired",
+}
+# token 落盘缓存（跨进程/重启复用，减少登录次数以降低风控风险）。
+# 存 data/javdb_app_token.json，与 config.yaml 分离，避免动生产配置。
+_TOKEN_CACHE_FILE = "javdb_app_token.json"
+
+# 进程级 token 复用：刮削每次都会 new 一个 client，若只靠落盘缓存仍要读文件；
+# 这里再存一份内存 token，同一进程内多次刮削只登录一次（避免触发风控）。
+_PROCESS_TOKEN: dict = {"token": None, "username": None}
+
+
+def _token_cache_path() -> Optional[Path]:
+    """token 缓存文件路径；解析失败返回 None（不缓存，仅进程内）。"""
+    try:
+        from app.config.manager import DATA_DIR
+
+        return Path(DATA_DIR) / _TOKEN_CACHE_FILE
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load_cached_token(username: Optional[str]) -> Optional[str]:
+    """读取落盘 token；账号不匹配或文件损坏则忽略。"""
+    p = _token_cache_path()
+    if p is None or not p.exists():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        tok = str(obj.get("token") or "").strip()
+        cached_user = str(obj.get("username") or "").strip()
+        if not tok:
+            return None
+        if username and cached_user and cached_user != username:
+            # 换了账号，旧 token 不可复用
+            return None
+        return tok
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _save_cached_token(token: str, username: Optional[str]) -> None:
+    """写入落盘 token（失败仅告警，不影响主链路）。"""
+    p = _token_cache_path()
+    if p is None:
+        return
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(
+                {"token": token, "username": username or "", "ts": int(time.time())},
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("写入 JavDB token 缓存失败: %s", e)
 
 # search movie_type 分区掩码
 ZONES = {
@@ -276,6 +363,9 @@ class JavDBAppClient:
         retries: int = 2,
         lang: str = _LANG,
         auto_host: bool = False,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+        token: Optional[str] = None,
     ):
         self._auto_host = auto_host or (base_url == "auto")
         self._base: Optional[str] = None if self._auto_host else base_url.rstrip("/")
@@ -285,6 +375,15 @@ class JavDBAppClient:
         self._lang = lang
         self._device_uuid = str(uuid.uuid4())
         self._http: Optional[httpx.AsyncClient] = None
+        # 登录态：预置 token 优先，其次落盘缓存，最后用账号密码登录
+        self._username = (username or "").strip() or None
+        self._password = password or None
+        self._token: Optional[str] = (token or "").strip() or None
+        self._token_lock: Optional[asyncio.Lock] = None
+
+    def has_credentials(self) -> bool:
+        """是否具备登录能力（预置 token 或账号密码）。"""
+        return bool(self._token or (self._username and self._password))
 
     async def ensure_base(self) -> str:
         """确保已选定 API host（自动选线模式惰性完成一次，结果进程内缓存）。
@@ -338,14 +437,109 @@ class JavDBAppClient:
             "device_uuid": self._device_uuid,
         }
 
+    async def login(
+        self,
+        username: Optional[str] = None,
+        password: Optional[str] = None,
+    ) -> Optional[str]:
+        """登录 JavDB App，成功后缓存 token 并返回；失败返回 None。
+
+        端点 `POST /api/v1/sessions`（form: 公共参数 + username/password）。
+        服务端返回 `{"success":1,"data":{"token":...}}`。
+        """
+        user = (username or self._username or "").strip()
+        pwd = password or self._password or ""
+        if not user or not pwd:
+            log.warning("JavDB App 登录跳过：未配置用户名/密码")
+            return None
+        base = await self.ensure_base()
+        client = await self._get_client()
+        ts = int(time.time())
+        form = self._public_params()
+        form["username"] = user
+        form["password"] = pwd
+        headers = {
+            "Accept": "application/json",
+            "accept-language": self._lang,
+            "jdsignature": make_signature(ts),
+        }
+        try:
+            r = await client.post(f"{base}{_LOGIN_PATH}", data=form, headers=headers)
+        except httpx.HTTPError as e:
+            log.warning("JavDB App 登录请求失败: %s: %s", type(e).__name__, e)
+            return None
+        if r.status_code >= 400:
+            log.warning("JavDB App 登录 HTTP %s: %s", r.status_code, r.text[:200])
+            return None
+        try:
+            env = r.json()
+        except Exception as e:  # noqa: BLE001
+            log.warning("JavDB App 登录响应非 JSON: %s", e)
+            return None
+        if not env.get("success"):
+            log.warning(
+                "JavDB App 登录失败: action=%s message=%s",
+                env.get("action"), env.get("message"),
+            )
+            return None
+        data = env.get("data") or {}
+        tk = str(data.get("token") or data.get("access_token") or "").strip()
+        if not tk:
+            log.warning("JavDB App 登录响应缺少 token")
+            return None
+        self._token = tk
+        self._username = user
+        if password:
+            self._password = password
+        _PROCESS_TOKEN["token"] = tk
+        _PROCESS_TOKEN["username"] = user
+        _save_cached_token(tk, user)
+        uid = (data.get("user") or {}).get("id") if isinstance(data.get("user"), dict) else None
+        log.info("JavDB App 登录成功: user=%s uid=%s", user, uid)
+        return tk
+
+    async def _ensure_token(self) -> Optional[str]:
+        """取登录 token：进程内 → 进程级共享 → 落盘缓存 → 账号密码登录。"""
+        if self._token:
+            return self._token
+        if self._token_lock is None:
+            self._token_lock = asyncio.Lock()
+        async with self._token_lock:
+            if self._token:
+                return self._token
+            shared = _PROCESS_TOKEN.get("token")
+            shared_user = _PROCESS_TOKEN.get("username")
+            if shared and (not self._username or not shared_user or shared_user == self._username):
+                self._token = shared
+                return shared
+            cached = _load_cached_token(self._username)
+            if cached:
+                self._token = cached
+                _PROCESS_TOKEN["token"] = cached
+                _PROCESS_TOKEN["username"] = self._username
+                return cached
+            if self._username and self._password:
+                return await self.login()
+            return None
+
     async def _request(
-        self, method: str, path: str, params: Optional[dict] = None
+        self,
+        method: str,
+        path: str,
+        params: Optional[dict] = None,
+        form: Optional[dict] = None,
+        auth: bool = True,
     ) -> Optional[dict]:
-        """发送带签名 + public 参数的请求，返回 data 字段；失败返回 None。"""
+        """发送带签名 + public 参数的请求，返回 data 字段；失败返回 None。
+
+        auth=True（默认）自动携带登录态，鉴权失效时清 token 重登一次。
+        """
         base = await self.ensure_base()
         client = await self._get_client()
         last_err: Optional[Exception] = None
+        relogged = False
         for _ in range(self._retries + 1):
+            token = await self._ensure_token() if auth else None
             ts = int(time.time())
             q = self._public_params()
             if params:
@@ -356,8 +550,13 @@ class JavDBAppClient:
                 "accept-language": self._lang,
                 "jdsignature": make_signature(ts),
             }
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
             try:
-                r = await client.request(method, url, headers=headers)
+                if form is not None:
+                    r = await client.request(method, url, headers=headers, data=dict(form))
+                else:
+                    r = await client.request(method, url, headers=headers)
             except httpx.HTTPError as e:
                 last_err = e
                 continue
@@ -370,8 +569,22 @@ class JavDBAppClient:
                 last_err = e
                 continue
             if not env.get("success"):
+                action = str(env.get("action") or "")
+                # 登录态失效 ⇒ 清 token 重登一次（只一次，避免账号异常时死循环）
+                if (
+                    auth and not relogged
+                    and action in _AUTH_ERROR_ACTIONS
+                    and self._username and self._password
+                ):
+                    log.info("JavDB App 登录态失效(%s)，重新登录后重试", action)
+                    self._token = None
+                    _PROCESS_TOKEN["token"] = None
+                    _PROCESS_TOKEN["username"] = None
+                    relogged = True
+                    if await self.login():
+                        continue
                 # 服务端业务错误（success:0）：ParameterInvalid / ResourceNotFound 等
-                log.debug("JavDB app api biz error: %s", env.get("action"))
+                log.debug("JavDB app api biz error: %s", action)
                 return None
             return env.get("data")
         if last_err:
@@ -784,9 +997,29 @@ class JavDBAppClient:
             self._http = None
 
 
-async def create_app_client_from_config() -> JavDBAppClient:
-    """从 MDCX 配置创建匿名客户端（仅取代理，无需登录）。
+def _read_app_creds() -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """从配置读取 JavDB App 凭据：返回 (token, username, password)。"""
+    try:
+        from app.config.manager import get_config
 
+        crawler = getattr(get_config(), "crawler", None)
+        if crawler is None:
+            return None, None, None
+        return (
+            getattr(crawler, "javdb_app_token", None) or None,
+            getattr(crawler, "javdb_app_username", None) or None,
+            getattr(crawler, "javdb_app_password", None) or None,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("读取 JavDB App 凭据失败: %s", e)
+        return None, None, None
+
+
+async def create_app_client_from_config(health_check: bool = True) -> JavDBAppClient:
+    """从 MDCX 配置创建已登录客户端（取代理 + 登录凭据）。
+
+    凭据优先级：crawler.javdb_app_token > crawler.javdb_app_username/password。
+    两者都为空时退化为匿名（服务端已封死匿名 ⇒ search/detail 全返回 None）。
     默认启用自动选线（auto_host=True）：启动时通过 /api/v1/startup 探测选择
     最快 API 域名并进程内缓存；失败自动回退官方镜像。
     """
@@ -797,13 +1030,27 @@ async def create_app_client_from_config() -> JavDBAppClient:
         proxy = get_effective_proxy_url()
     except Exception:  # noqa: BLE001
         log.debug("create_app_client_from_config: 读取代理配置失败，使用直连")
-    client = JavDBAppClient(proxy=proxy, auto_host=True)
+    token, username, password = _read_app_creds()
+    client = JavDBAppClient(
+        proxy=proxy,
+        auto_host=True,
+        username=username,
+        password=password,
+        token=token,
+    )
+    if not client.has_credentials():
+        log.warning(
+            "JavDB App 未配置登录凭据（crawler.javdb_app_username/password）——"
+            "服务端已封死匿名通道，该源将全部 not_listed"
+        )
     # 启动时做一次轻量健康检查（不阻塞调用方；失败仅打 WARNING）
-    try:
-        asyncio.create_task(_async_health_check(client))
-    except RuntimeError:
-        # 无事件循环（CLI/测试环境）则跳过
-        pass
+    # 注意：刮削路径传 health_check=False，避免每部片多打一次探测请求。
+    if health_check:
+        try:
+            asyncio.create_task(_async_health_check(client))
+        except RuntimeError:
+            # 无事件循环（CLI/测试环境）则跳过
+            pass
     return client
 
 
