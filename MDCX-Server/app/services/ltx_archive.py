@@ -185,7 +185,13 @@ def credential_value() -> tuple[str | None, str]:
 
 
 def credential_info() -> dict:
-    """凭证状态（**绝不返回凭证值**，供前端展示与预警）。"""
+    """凭证状态（**绝不返回凭证值**，供前端展示与预警）。
+
+    ⚠️ ``expires_at`` 只解析 ``ltx_pass`` 内嵌的到期时间戳，**不代表凭证仍有效**：
+    2026-12-02 实测就出现过「剩余 5 天但握手 403 reason=verify」——源站提前作废了
+    该值。判断死活的唯一可靠办法是真握手一次（``/ltx-snapshot/credential`` 的
+    verify/refresh 路径），这里的时间信息只用于临期提醒。
+    """
     value, source = credential_value()
     info = {
         "configured": bool(value),

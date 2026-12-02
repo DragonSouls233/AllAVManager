@@ -161,12 +161,13 @@
       <div class="cred-help">
         <p>
           源站有人机验证，同步需带 <code>ltx_pass</code> 凭证（约 7 天有效，站点不会自动续期）。
+          取凭证时连同 <code>ltx_crypto</code>、<code>ltx_u</code> 一起带上最稳。
           到期后按下面步骤重新取一次，粘贴保存即可，<b>无需重启服务</b>：
         </p>
         <ol>
           <li>在浏览器打开 <b>https://ltxlib.dpdns.org/</b> 并通过验证，能看到影片列表；</li>
           <li>按 <b>F12</b> → <b>Network</b> → 刷新 → 点 <code>/api/items</code> 请求；</li>
-          <li>在 <b>Request Headers</b> 的 <code>Cookie:</code> 行里，只复制 <code>ltx_pass=</code> 和 <code>ltx_c=</code> <b>后面的值</b>，分别填到下面两个框（前缀已预设，<b>不用填 ltx_pass= / ltx_c=</b>；整行粘进来也能自动识别）。</li>
+          <li>在 <b>Request Headers</b> 的 <code>Cookie:</code> 行里取 <code>ltx_pass</code>、<code>ltx_crypto</code>、<code>ltx_u</code> 三项。既可以把 <b>整行 Cookie 直接粘进第一个框</b>（自动识别全部三项），也可以把值分别填到对应框里。</li>
         </ol>
       </div>
       <div class="cred-fields">
@@ -174,18 +175,27 @@
           <label class="cred-field-label">ltx_pass <span class="cred-req">必填</span></label>
           <el-input
             v-model="credPassValue" clearable
-            placeholder="只粘贴 = 后面的值，例如 3be34e...（约 7 天有效）"
+            placeholder="整行 Cookie 或只粘 ltx_pass 的值，例如 3be34e...（约 7 天有效）"
           >
             <template #prepend>ltx_pass=</template>
           </el-input>
         </div>
         <div class="cred-field">
-          <label class="cred-field-label">ltx_c <span class="cred-opt">选填</span></label>
+          <label class="cred-field-label">ltx_crypto <span class="cred-opt">选填</span></label>
           <el-input
-            v-model="credCValue" clearable
-            placeholder="只粘贴 = 后面的值，例如 402db0..."
+            v-model="credCryptoValue" clearable
+            placeholder="只粘贴 = 后面的值，例如 AbC123...（会话加密标记）"
           >
-            <template #prepend>ltx_c=</template>
+            <template #prepend>ltx_crypto=</template>
+          </el-input>
+        </div>
+        <div class="cred-field">
+          <label class="cred-field-label">ltx_u <span class="cred-opt">选填</span></label>
+          <el-input
+            v-model="credUValue" clearable
+            placeholder="只粘贴 = 后面的值，例如 755ea0...（站点用户标记）"
+          >
+            <template #prepend>ltx_u=</template>
           </el-input>
         </div>
       </div>
@@ -358,8 +368,9 @@ const newPlaylistName = ref('')
 // LTX 同步凭证（ltx_pass）自助管理
 const credInfo = ref(null)
 const credDialog = ref(false)
-const credPassValue = ref('')   // 只填 ltx_pass= 后面的值
-const credCValue = ref('')      // 只填 ltx_c= 后面的值
+const credPassValue = ref('')    // ltx_pass（必填）
+const credCryptoValue = ref('')  // ltx_crypto（选填）
+const credUValue = ref('')       // ltx_u（选填）
 const credSaving = ref(false)
 const credResult = ref(null)
 const credRefreshAfterSave = ref(true)
@@ -682,7 +693,8 @@ async function updateSnapshot() {
 async function openCredential() {
   credDialog.value = true
   credPassValue.value = ''
-  credCValue.value = ''
+  credCryptoValue.value = ''
+  credUValue.value = ''
   credResult.value = null
   try {
     credInfo.value = await getLtxCredential()
@@ -692,30 +704,36 @@ async function openCredential() {
 }
 
 /**
- * 从输入框内容里提取 cookie 的「纯值」。
- * 用户正常只填值；但也容错：误贴了 `ltx_pass=xxx`、整行 `ltx_c=...; ltx_pass=...`、
- * 或带 `Cookie:` 前缀/引号，都能正确提取，避免再次出现格式贴错。
+ * 从输入框内容里取指定 cookie 的「纯值」，三种粘贴形态都认：
+ * 1) 纯值 `3be34e...`（常规用法）
+ * 2) 带前缀 `ltx_pass=3be34e...`
+ * 3) 整行 Cookie `ltx_crypto=...; ltx_pass=...; ltx_u=...`（按名字精确取）
+ * 另容错 `Cookie:` 前缀与包裹引号——历史上贴错格式导致的假失败太多了。
  */
-function extractCookieValue(input, name) {
-  let s = String(input || '').trim()
-  if (!s) return ''
-  // 含 `name=value`：从整行 Cookie 里按 name 精确取值（分号/空白分隔）
+function pickCookie(input, name) {
+  const raw = String(input || '').trim()
+  if (!raw) return ''
+  const s = raw.replace(/^cookie\s*:\s*/i, '').replace(/^["']+|["']+$/g, '')
+  if (!/[;=\s]/.test(s)) return s   // 纯值：没有任何分隔符
   const m = s.match(new RegExp('(?:^|[;\\s])' + name + '=([^;\\s]+)'))
-  if (m) return m[1].trim()
-  // 否则视为纯值：去掉可能的 Cookie: 前缀与包裹引号
-  s = s.replace(/^cookie\s*:\s*/i, '')
-  return s.replace(/^["']+|["']+$/g, '').trim()
+  return m ? m[1].trim() : ''
 }
 
 async function saveCredential() {
-  // 从两个框各自提取纯值（整行粘到任一框也能识别），前端拼成标准分号格式
-  const pass = extractCookieValue(credPassValue.value, 'ltx_pass')
-  const cv = extractCookieValue(credCValue.value, 'ltx_c')
+  const pass = pickCookie(credPassValue.value, 'ltx_pass')
   if (!pass) {
-    ElMessage.warning('请填写 ltx_pass 的值（= 后面那段）')
+    ElMessage.warning('请填写 ltx_pass 的值（或把整行 Cookie 粘进来）')
     return
   }
-  const v = 'ltx_pass=' + pass + (cv ? '; ltx_c=' + cv : '')
+  // 整行粘贴到第一个框时，ltx_crypto / ltx_u 也在那一行里 → 回退去第一个框里找
+  const crypto = pickCookie(credCryptoValue.value, 'ltx_crypto')
+    || pickCookie(credPassValue.value, 'ltx_crypto')
+  const u = pickCookie(credUValue.value, 'ltx_u')
+    || pickCookie(credPassValue.value, 'ltx_u')
+  const parts = ['ltx_pass=' + pass]
+  if (crypto) parts.push('ltx_crypto=' + crypto)
+  if (u) parts.push('ltx_u=' + u)
+  const v = parts.join('; ')
   credSaving.value = true
   credResult.value = null
   try {

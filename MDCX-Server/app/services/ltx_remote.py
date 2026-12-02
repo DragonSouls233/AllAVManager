@@ -4,8 +4,12 @@
 
 1) ``POST /api/crypto/session``  body ``{"v":1,"publicKey":<b64url(ECDH P-256 未压缩公钥 65B)>}``
    需 Cookie ``ltx_pass``（站点 Turnstile 通过后下发，可移植、内嵌到期时间）。
+   一并带上 ``ltx_crypto`` / ``ltx_u`` 更稳（2026-12-02 实测：仅 ``ltx_pass`` 也能过，
+   所以 ``cf_clearance`` **不是必需**——曾误判为必需，实际是旧 ``ltx_pass`` 被源站
+   作废；内嵌到期时间仍写 12-07 但握手 403 ``reason=verify``，所以**别用时间戳
+   判断凭证还活着**）。
    响应 ``{"v":1,"sid","publicKey","salt","expiresAt"}``，并 ``Set-Cookie: ltx_crypto``
-   （HttpOnly，Path=/api）。缺 ltx_pass 或已过期 → 403 ``{"reason":"verify"}``。
+   （HttpOnly，Path=/api）。缺有效 ltx_pass → 403 ``{"reason":"verify"}``。
 
 2) 共享密钥 = ECDH(本地私钥, 服务端公钥)。
    AES key = HKDF-SHA256(shared, salt, info="ltx-api-response-v1:<sid>")，32 字节。
@@ -170,8 +174,10 @@ class LtxClient:
             reason = (info or {}).get("reason")
             if reason == "verify":
                 raise LtxAuthError(
-                    "LTX 站点要求人机验证（站点已迁到 %s）：请在「JAV · LTX 库」页点"
-                    "『凭证设置』粘贴最新的 ltx_pass Cookie" % ORIGIN
+                    "LTX 站点拒绝了当前凭证（%s）：ltx_pass 虽未到内嵌到期时间，"
+                    "但源站已作废它——请在「JAV · LTX 库」页点『凭证设置』，"
+                    "从浏览器 Network 里复制 /api/items 的整行 Cookie"
+                    "（ltx_pass / ltx_crypto / ltx_u）重新保存" % ORIGIN
                 )
             raise LtxAuthError("LTX 加密会话被拒（HTTP 403，reason=%s）" % reason)
         if r.status_code != 200:
