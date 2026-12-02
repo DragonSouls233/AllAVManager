@@ -239,7 +239,7 @@ async function onDeleteList() {
 
 async function onMove(row, direction) {
   try {
-    await movePlaylistItem(row.id, direction)
+    await movePlaylistItem(current.value.id, row.id, direction)
     await selectPlaylist(current.value.id)
     await loadListCounts()
   } catch (e) {

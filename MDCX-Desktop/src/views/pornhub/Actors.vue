@@ -43,6 +43,19 @@
         @click="fixActorUrls"
       >修复主页URL</el-button>
 
+      <!-- 身份过滤（2026-12-02）：PornHub 用 /pornstar/ 与 /model/ 区分职业与素人 -->
+      <el-select
+        v-model="performerType"
+        size="small"
+        style="width: 120px"
+        @change="onPerformerTypeChange"
+      >
+        <el-option label="全部身份" value="" />
+        <el-option label="职业演员" value="pornstar" />
+        <el-option label="认证模特" value="model" />
+        <el-option label="未知" value="unknown" />
+      </el-select>
+
       <!-- 视图切换（2026-12-01，对齐 peach 0.64 的「索引页可切可排序表格」）：
            演员上千时卡片翻页效率很低，表格一屏能看 50 行且可按作品数/名字/入库时间排序。
            选择记在 localStorage，下次进来保持。 -->
@@ -90,6 +103,14 @@
           <div v-if="actor.nationality" class="actor-nationality">
             <el-tag size="mini" type="info">{{ actor.nationality }}</el-tag>
           </div>
+          <div v-if="actor.performer_type && actor.performer_type !== 'unknown'" class="actor-type">
+            <el-tag size="mini" :type="actor.performer_type === 'pornstar' ? 'success' : 'warning'">
+              {{ actor.performer_type === 'pornstar' ? '职业' : '素人' }}
+            </el-tag>
+          </div>
+          <div v-if="actor.hotmap" class="actor-board">
+            <a @click.stop="goHotMap(actor)">榜单 #{{ actor.hotmap.rank }}</a>
+          </div>
           <div v-if="actor.profile_status" class="actor-status">
             <el-tag size="mini" :type="profileStatusType(actor.profile_status)">{{ profileStatusText(actor.profile_status) }}</el-tag>
           </div>
@@ -131,6 +152,16 @@
           <span v-else class="dim">—</span>
         </template>
       </el-table-column>
+      <el-table-column label="身份" width="100">
+        <template #default="{ row }">
+          <el-tag
+            v-if="row.performer_type && row.performer_type !== 'unknown'"
+            size="mini"
+            :type="row.performer_type === 'pornstar' ? 'success' : 'warning'"
+          >{{ row.performer_type === 'pornstar' ? '职业' : '素人' }}</el-tag>
+          <span v-else class="dim">未知</span>
+        </template>
+      </el-table-column>
       <el-table-column label="作品数" prop="movie_count" width="110" align="right" sortable="custom" />
       <el-table-column label="资料状态" width="110">
         <template #default="{ row }">
@@ -145,6 +176,15 @@
           <el-tag size="mini" :type="row.source === 'scraper' ? 'success' : 'info'">
             {{ sourceText(row.source) }}
           </el-tag>
+        </template>
+      </el-table-column>
+      <el-table-column label="榜单" width="120">
+        <template #default="{ row }">
+          <a
+            v-if="row.hotmap" class="board-rank" :title="`${row.hotmap.date} 第 ${row.hotmap.rank} 名`"
+            @click="goHotMap(row)"
+          >#{{ row.hotmap.rank }}</a>
+          <span v-else class="dim">未在榜</span>
         </template>
       </el-table-column>
       <el-table-column label="入库时间" prop="created_at" width="170" sortable="custom">
@@ -204,10 +244,19 @@ const actors = ref([])
 // 视图模式：card | table（2026-12-01 新增，来自 peach 的索引页表格）
 const VIEW_KEY = 'pornhub.actors.viewMode'
 const viewMode = ref(localStorage.getItem(VIEW_KEY) === 'table' ? 'table' : 'card')
+
 function setViewMode(mode) {
   if (viewMode.value === mode) return
   viewMode.value = mode
   localStorage.setItem(VIEW_KEY, mode)
+}
+
+// 身份过滤：pornstar(职业) / model(素人) / unknown
+const performerType = ref(store.actorPerformerType || '')
+function onPerformerTypeChange() {
+  store.actorPerformerType = performerType.value
+  store.actorPage = 1
+  loadActors()
 }
 
 // el-table 自定义排序 → 后端 sort_by/sort_dir 白名单只有这三个字段
@@ -478,6 +527,15 @@ function goActorDetail(id) {
   router.push(`/pornhub/actors/${id}`)
 }
 
+/** 反向视角：跳到榜单页并直接打开这个人的走势抽屉 */
+function goHotMap(row) {
+  if (!row?.performer_slug) {
+    router.push('/pornhub/hotmap')
+    return
+  }
+  router.push({ path: '/pornhub/hotmap', query: { slug: row.performer_slug } })
+}
+
 function handleAvatarError(e) {
   e.target.src = 'data:image/svg+xml;charset=utf-8,%3Csvg xmlns="http://www.w3.org/2000/svg" width="120" height="120"%3E%3Crect width="120" height="120" fill="%23111827"/%3E%3Ctext x="60" y="66" text-anchor="middle" font-size="40" fill="%23666"%3E%3F%3C/text%3E%3C/svg%3E'
 }
@@ -546,4 +604,9 @@ onMounted(async () => {
 .cell-alias { font-size: 11px; color: var(--text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cell-link { margin-left: 6px; font-size: 12px; color: var(--accent, #409eff); cursor: pointer; }
 .dim { color: var(--text-placeholder, #a8abb2); }
+.actor-type { margin-top: 3px; }
+.actor-board { margin-top: 3px; font-size: 11px; }
+.actor-board a { color: #16a34a; cursor: pointer; }
+.actor-board a:hover { text-decoration: underline; }
+.board-rank { color: #16a34a; font-weight: 600; cursor: pointer; }
 </style>

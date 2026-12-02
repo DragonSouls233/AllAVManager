@@ -62,6 +62,8 @@ export const usePornhubStore = defineStore('pornhub', () => {
   const actorSearch = ref('')
   const actorNationality = ref('')
   const actorProfileStatus = ref('')
+  // 身份过滤：pornstar(职业) / model(素人) / unknown；空 = 全部
+  const actorPerformerType = ref('')
   const actorSortBy = ref('movie_count')
   const actorSortDir = ref('desc')
   const nationalities = ref([])
@@ -158,6 +160,7 @@ export const usePornhubStore = defineStore('pornhub', () => {
       search: actorSearch.value,
       nationality: actorNationality.value,
       profile_status: actorProfileStatus.value,
+      performer_type: actorPerformerType.value,
       sort_by: actorSortBy.value,
       sort_dir: actorSortDir.value,
     }
@@ -254,7 +257,7 @@ export const usePornhubStore = defineStore('pornhub', () => {
     // state
     movies, total, loading, page, pageSize, sortBy, sortDir, filters,
     actors, actorTotal, actorPage, actorPageSize, actorSearch,
-    actorNationality, actorProfileStatus, actorSortBy, actorSortDir,
+    actorNationality, actorProfileStatus, actorPerformerType, actorSortBy, actorSortDir,
     nationalities, externalStatus, currentMovie, currentActor,
     // 影片 actions
     loadMovies, loadMovieDetail, scrapeMovie, rescrapeMovie, updateMovie,

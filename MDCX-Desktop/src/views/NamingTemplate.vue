@@ -165,8 +165,11 @@
           </template>
           <ul class="tip-list">
             <li>使用 <code>{% if is_uncensored %}[无码]{% endif %}</code> 添加条件标记</li>
-            <li>使用 <code>{{ actors[0] }}</code> 取列表首项（演员）</li>
-            <li>使用 <code>{{ title|truncate_str(40) }}</code> 截断长标题</li>
+            <!-- 🔴 v-pre 必须加：这几行是 Jinja 语法示例，不加会被 Vue 当成插值编译。
+                 `{{ actors[0] }}` 里的 actors 在组件里不存在 ⇒ 渲染时抛
+                 "Cannot read properties of undefined (reading '0')"，整页交互挂掉。 -->
+            <li v-pre>使用 <code>{{ actors[0] }}</code> 取列表首项（演员）</li>
+            <li v-pre>使用 <code>{{ title|truncate_str(40) }}</code> 截断长标题</li>
             <li>目录模板用 <code>/</code> 作为层级分隔符</li>
             <li>StrictUndefined 模式下，缺失变量会报错；建议用 <code>{% if x %}...{% endif %}</code> 包裹可选字段</li>
             <li>所有模板在沙箱中执行，无法访问文件系统或执行任意代码</li>

@@ -62,6 +62,11 @@ export const NAV = [
       { key: 'western',    label: '欧美',     emoji: '🌍', to: '/western/movies',    countKey: 'movies', moduleFlag: 'western',    legacy: ['/western', '/western/actors', '/western/config'] },
       { key: 'western-actors',    label: '欧美 · 演员库',     emoji: '👤', to: '/western/actors',     moduleFlag: 'western',    legacy: ['/western/actors', '/western/actors/:id'] },
       { key: 'anime',      label: '里番',     emoji: '📺', to: '/anime',             countKey: 'movies', moduleFlag: 'anime',      legacy: ['/anime/series', '/anime/favorites'] },
+      // 🔴 2026-12-01：web 侧栏原先只留一个扁平「里番」，桌面端却有 影片库/系列/喜好 三项，
+      // 两端口径不一致导致「里番系列」在 web 上找不到入口（页面与接口都在，数据 1468 条）。
+      // 这里补齐，与 Layout.vue 的 anime 子菜单对齐。
+      { key: 'anime-series',    label: '里番 · 系列', emoji: '🗂️', to: '/anime/series',    moduleFlag: 'anime',      legacy: ['/anime/series'] },
+      { key: 'anime-favorites', label: '里番 · 喜好', emoji: '★',  to: '/anime/favorites', moduleFlag: 'anime',      legacy: ['/anime/favorites'] },
       { divider: true },
       { key: 'favorites',  label: '收藏夹',   icon: 'Star',      to: '/favorites' },
       { key: 'cover-wall', label: '封面墙',   icon: 'Grid',      to: '/cover-wall' },

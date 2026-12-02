@@ -496,7 +496,16 @@ const loadTasks = async () => {
 const loadAll = async () => {
   loading.value = true
   try {
-    await Promise.all([loadConfig(), loadStatus(), loadTasks()])
+    // 🔴 先读配置再决定要不要读状态：未配置激活下载器时
+    // /downloaders/status 与 /tasks 必然 400（后端主动抛的业务提示），
+    // 并发发出去只会在控制台留下两个 400，页面还得各自 catch 一遍。
+    await loadConfig()
+    if (form.active) {
+      await Promise.all([loadStatus(), loadTasks()])
+    } else {
+      status.value = null
+      tasks.value = []
+    }
   } finally {
     loading.value = false
   }

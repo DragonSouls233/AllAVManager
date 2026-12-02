@@ -46,6 +46,14 @@
       </div>
       <div class="hm-seg hm-seg-sm">
         <button
+          v-for="t in PERFORMER_TYPES" :key="t.key"
+          class="seg-btn" :class="{ active: performerType === t.key }"
+          :title="t.desc"
+          @click="setPerformerType(t.key)"
+        >{{ t.label }}</button>
+      </div>
+      <div class="hm-seg hm-seg-sm">
+        <button
           v-for="w in WINDOWS" :key="w.key"
           class="seg-btn" :class="{ active: window === w.key }"
           @click="setWindow(w.key)"
@@ -55,6 +63,24 @@
         <span class="lg-label">跑输</span>
         <i class="lg-bar" />
         <span class="lg-label">跑赢</span>
+      </div>
+
+      <!-- 与本地库挂钩（对齐 LTX「已拥有 / 缺失」）：哪些人我们已经有片 -->
+      <div class="hm-local">
+        <el-checkbox v-model="onlyMissing" size="small">只看未入库</el-checkbox>
+        <el-tag v-if="localSummary" size="small" type="success" effect="plain">
+          已入库 {{ localSummary.owned }}
+        </el-tag>
+        <el-tag v-if="localSummary && localSummary.known" size="small" type="warning" effect="plain">
+          仅收录 {{ localSummary.known }}
+        </el-tag>
+        <el-tag v-if="localSummary" size="small" type="info" effect="plain">
+          未入库 {{ localSummary.missing }}
+        </el-tag>
+        <el-button
+          v-if="missingCount" text size="mini"
+          @click="copyMissing"
+        >复制未入库名单</el-button>
       </div>
     </div>
 
@@ -89,12 +115,15 @@
         <div
           v-for="(t, i) in tiles" :key="t.item.slug"
           class="hm-tile"
+          :class="{ owned: t.item.local?.status === 'owned' }"
           :style="tileStyle(t, i)"
           @mouseenter="onTileEnter($event, t.item)"
           @mousemove="onTileMove($event)"
           @mouseleave="hover = null"
           @click="openPerformer(t.item)"
         >
+          <!-- 已入库的方片右上角打一个点，扫一眼就知道哪些是我们的 -->
+          <span v-if="t.item.local?.status === 'owned'" class="tile-owned">已有</span>
           <template v-if="t.w > 78 && t.h > 36">
             <div class="tile-name">{{ t.item.name }}</div>
             <div v-if="t.h > 58" class="tile-pct" :class="{ neg: t.item.growth_pct < 0 }">
@@ -116,7 +145,9 @@
           </div>
           <p class="hm-empty-tip">
             榜单需要<strong>至少两天</strong>的快照才能算增速：第一次抓取只建基线，
-            隔天再抓一次才会出现涨幅。每天抓一次即可长期可用。
+            隔天再抓一次才会出现涨幅。每天抓一次即可长期可用。<br>
+            「上升新星」对应榜单第 51-250 位，只抓 100 位时这一档会是空的 ——
+            把数量改成 <strong>200 或 250</strong> 才能覆盖到。
           </p>
         </el-empty>
       </div>
@@ -138,12 +169,19 @@
         名次 {{ hover.item.rank }} · 累计 {{ fmtViews(hover.item.total_views) }}
       </div>
       <div v-if="hover.item.country" class="tip-row tip-dim">{{ hover.item.country }}</div>
+      <div class="tip-row">
+        <span v-if="hover.item.local?.status === 'owned'" class="owned-tag">
+          已有 {{ hover.item.local.movie_count }} 部
+        </span>
+        <span v-else-if="hover.item.local?.status === 'known'" class="known-tag">已收录 · 0 部</span>
+        <span v-else class="miss-tag">未入库</span>
+      </div>
     </div>
 
     <!-- ── 排行榜表 ── -->
     <section v-if="board?.items?.length" class="hm-table-card">
       <div class="hm-table-head">
-        <h3>排行明细 <span class="dim">（前 {{ Math.min(board.items.length, 50) }} 位 / 共 {{ board.items.length }} 位）</span></h3>
+        <h3>排行明细 <span class="dim">（前 {{ Math.min(displayItems.length, 50) }} 位 / 共 {{ displayItems.length }} 位）</span></h3>
         <span class="dim small">
           已过滤基准播放量 &lt; {{ fmtViews(board.meta?.min_baseline_views || 1000000) }} 的演员
           <template v-if="board.meta?.filtered_low_baseline">
@@ -151,7 +189,7 @@
           </template>
         </span>
       </div>
-      <el-table :data="board.items.slice(0, 50)" size="small" :show-overflow-tooltip="true">
+      <el-table :data="displayItems.slice(0, 50)" size="small" :show-overflow-tooltip="true">
         <el-table-column label="#" width="56">
           <template #default="{ $index }">{{ $index + 1 }}</template>
         </el-table-column>
@@ -159,6 +197,17 @@
           <template #default="{ row }">
             <a class="row-name" @click="openPerformer(row)">{{ row.name }}</a>
             <el-tag v-if="row.country" size="mini" type="info" class="row-tag">{{ row.country }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="本地" width="110">
+          <template #default="{ row }">
+            <el-tag v-if="row.local?.status === 'owned'" size="mini" type="success">
+              已有 {{ row.local.movie_count }} 部
+            </el-tag>
+            <el-tag v-else-if="row.local?.status === 'known'" size="mini" type="warning">
+              仅收录
+            </el-tag>
+            <span v-else class="miss-tag">未入库</span>
           </template>
         </el-table-column>
         <el-table-column label="涨幅" width="110" align="right">
@@ -214,8 +263,32 @@
               <template v-if="detail.country">{{ detail.country }} · </template>
               {{ detail.points.length }} 天记录
             </div>
+            <div class="person-local">
+              <el-tag v-if="detail.local?.status === 'owned'" size="mini" type="success">
+                本地已有 {{ detail.local.movie_count }} 部
+              </el-tag>
+              <el-tag v-else-if="detail.local?.status === 'known'" size="mini" type="warning">
+                本地已收录 · 暂无作品
+              </el-tag>
+              <span v-else class="miss-tag">本地未入库</span>
+              <el-tag
+                v-if="detail.local?.performer_type && detail.local.performer_type !== 'unknown'"
+                size="mini" type="info" style="margin-left:4px"
+              >{{ detail.local.performer_type === 'pornstar' ? '职业' : '素人' }}</el-tag>
+            </div>
           </div>
         </div>
+
+        <!-- 已入库 → 直接跳本地演员详情；未入库 → 提示怎么补 -->
+        <div v-if="detail.local?.actor_id" class="person-actions">
+          <el-button type="primary" size="small" @click="openLocalActor(detail.local.actor_id)">
+            打开本地演员页
+          </el-button>
+        </div>
+        <p v-else class="person-hint dim">
+          这个人本地还没有作品。可以先到「PORNHub · 演员库」按名字收录，
+          或点上面的主页链接去补片。
+        </p>
 
         <svg v-if="spark" class="spark" viewBox="0 0 340 90" preserveAspectRatio="none">
           <polyline :points="spark.line" fill="none" stroke="#22c55e" stroke-width="2" />
@@ -246,6 +319,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   getHotmapBoard, getHotmapStatus, refreshHotmap, importHotmapRows,
@@ -262,6 +336,11 @@ const GENDERS = [
   { key: 'female', label: '女演员' },
   { key: 'male', label: '男演员' },
 ]
+// 两个独立榜单目录：/pornstars 是职业演员，/models 是认证模特（素人向）
+const PERFORMER_TYPES = [
+  { key: 'pornstar', label: '职业演员', desc: 'PornHub /pornstars 榜（片商发行、官方档案）' },
+  { key: 'model', label: '认证模特', desc: 'PornHub /models 榜（自上传、素人向）' },
+]
 const WINDOWS = [
   { key: '1d', label: '1 天' },
   { key: '7d', label: '7 天' },
@@ -271,6 +350,13 @@ const WINDOWS = [
 const mode = ref('rising')
 const gender = ref('female')
 const window = ref('1d')
+const performerType = ref('pornstar')
+
+const router = useRouter()
+const route = useRoute()
+
+// 与本地演员库挂钩：只看还没入库的人
+const onlyMissing = ref(false)
 
 const board = ref(null)
 const status = ref(null)
@@ -293,8 +379,21 @@ let pollTimer = null
 const modeLabel = computed(() => MODES.find(m => m.key === mode.value)?.label || '')
 const lastRun = computed(() => status.value?.last_run || board.value?.meta?.last_run || null)
 
-const tiles = computed(() => {
+// 本地库对照：已入库 / 仅收录 / 未入库
+const localSummary = computed(() => board.value?.meta?.local_summary || null)
+const missingCount = computed(() =>
+  (board.value?.items || []).filter(it => it.local?.status === 'missing').length
+)
+
+// 过滤后的展示集（树图与表格共用）
+const displayItems = computed(() => {
   const items = board.value?.items || []
+  if (!onlyMissing.value) return items
+  return items.filter(it => it.local?.status !== 'owned')
+})
+
+const tiles = computed(() => {
+  const items = displayItems.value
   if (!items.length) return []
   // 树图面积必须为正：负增长统一压到 0.1，只为“还在图上”，不计入面积语义
   const values = items.map(it => ({ ...it, value: Math.max(it.growth_pct, 0.1) }))
@@ -303,10 +402,17 @@ const tiles = computed(() => {
 
 const emptyText = computed(() => {
   if (!status.value) return '加载中…'
+  const meta = board.value?.meta
+  const typeLabel = PERFORMER_TYPES.find(t => t.key === performerType.value)?.label || '该'
+  if (meta && meta.snapshots === 0) return `「${typeLabel}」榜还没有快照，点右上角「抓取今日榜单」`
   if (!status.value.total_rows) return '还没有榜单快照'
   if (status.value.day_count < 2) return '快照只有 1 天，还不能算增速'
-  const meta = board.value?.meta
-  if (meta?.reason === 'no_cohort') return '该分档暂无符合条件的演员'
+  if (meta?.reason === 'no_cohort') {
+    const c = meta.mode_counts || {}
+    const total = (c.celebs || 0) + (c.rising || 0) + (c.gems || 0)
+    if (!total) return '今天抓到的演员都还没有基准数据（昨天没抓到同一批人）'
+    return `当前档位暂无数据（头部 ${c.celebs || 0} / 上升 ${c.rising || 0} / 遗珠 ${c.gems || 0}）`
+  }
   return '暂无数据'
 })
 
@@ -342,7 +448,24 @@ function tileStyle(t, i) {
 async function loadBoard() {
   loading.value = true
   try {
-    board.value = await getHotmapBoard({ mode: mode.value, gender: gender.value, window: window.value })
+    const res = await getHotmapBoard({
+      mode: mode.value, gender: gender.value, window: window.value,
+      performer_type: performerType.value,
+    })
+    board.value = res
+    // 当前档位没数据、别的档位有 → 自动切过去。
+    // 典型场景：只抓了榜单前 100 位，「上升新星(51-250)」是空的，但页面默认停在这一档，
+    // 用户看到一片空白会以为功能坏了。
+    const counts = res?.meta?.mode_counts || {}
+    if (!(res?.items || []).length) {
+      const alt = MODES.map(m => m.key).find(k => k !== mode.value && (counts[k] || 0) > 0)
+      if (alt) {
+        const from = modeLabel.value
+        mode.value = alt
+        ElMessage.info(`「${from}」当前没有数据，已自动切到「${MODES.find(m => m.key === alt)?.label}」`)
+        return loadBoard()
+      }
+    }
   } catch (e) {
     board.value = null
   } finally {
@@ -374,10 +497,17 @@ function setWindow(v) {
   loadBoard()
 }
 
+function setPerformerType(v) {
+  if (performerType.value === v) return
+  performerType.value = v
+  loadBoard()
+}
+
 async function startRefresh() {
   try {
     await ElMessageBox.confirm(
-      `将从 PornHub 官方 top 榜抓取前 ${fetchLimit.value} 位（${gender.value === 'male' ? '男' : '女'}演员）的累计播放量。\n` +
+      `将从 PornHub 官方榜单抓取前 ${fetchLimit.value} 位（${gender.value === 'male' ? '男' : '女'}，` +
+      '职业演员与认证模特混排在同一页，会一起抓下来并按类型分开统计）。\n' +
       '串行限速抓取，约需 ' + Math.max(1, Math.round(fetchLimit.value / 30)) + ' 分钟，可在后台运行。\n' +
       '同一天重复抓取只更新数据，不会重复建快照。',
       '抓取今日榜单',
@@ -387,7 +517,9 @@ async function startRefresh() {
 
   refreshing.value = true
   try {
-    const res = await refreshHotmap({ gender: gender.value, limit: fetchLimit.value })
+    const res = await refreshHotmap({
+      gender: gender.value, limit: fetchLimit.value, list_type: 'both',
+    })
     ElMessage.success(res?.message || '已开始抓取（后台进行）')
     startPolling()
   } catch (e) {
@@ -427,13 +559,23 @@ function onTileMove(e) {
 async function openPerformer(item) {
   if (!item?.slug) return
   drawer.value = true
-  detail.value = { name: item.name, points: [], photo_url: item.photo_url, profile_url: item.profile_url, country: item.country }
+  detail.value = {
+    name: item.name, points: [], photo_url: item.photo_url,
+    profile_url: item.profile_url, country: item.country, local: item.local,
+  }
   try {
     const res = await getPornhubHotmapPerformer(item.slug)
-    if (res) detail.value = res
+    if (res) detail.value = { ...res, local: item.local }
   } catch (e) {
     // 历史拿不到不影响抽屉先展示榜单元数据
   }
+}
+
+/** 已入库的演员 → 直接跳本地演员详情页 */
+function openLocalActor(actorId) {
+  if (!actorId) return
+  drawer.value = false
+  router.push(`/pornhub/actors/${actorId}`)
 }
 
 function pickFile() {
@@ -469,6 +611,19 @@ function fmtViews(n) {
   if (abs >= 1e3) return (v / 1e3).toFixed(1) + 'K'
   return String(Math.round(v))
 }
+
+/** 复制未入库演员名单（每行 `名字 | 主页`，方便贴到别处去补） */
+async function copyMissing() {
+  const miss = (board.value?.items || []).filter(it => it.local?.status === 'missing')
+  if (!miss.length) return
+  const text = miss.map(it => `${it.name} | ${it.profile_url}`).join('\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success(`已复制 ${miss.length} 位未入库演员`)
+  } catch (e) {
+    ElMessage.warning('浏览器不允许写剪贴板，可在表格里手动选中复制')
+  }
+}
 function initials(name) {
   return (name || '?').trim().slice(0, 2).toUpperCase()
 }
@@ -480,6 +635,12 @@ onMounted(async () => {
   await nextTick()
   await loadStatus()
   await loadBoard()
+  // 反向视角入口：从演员库点过来时带 ?slug=xxx，直接打开这个人的走势抽屉
+  const targetSlug = String(route.query.slug || '').trim()
+  if (targetSlug) {
+    const hit = (board.value?.items || []).find(it => it.slug === targetSlug)
+    if (hit) await openPerformer(hit)
+  }
   const el = mapWrap.value
   if (el && typeof ResizeObserver !== 'undefined') {
     ro = new ResizeObserver(entries => {
@@ -523,6 +684,19 @@ onBeforeUnmount(() => {
 .hm-legend { margin-left: auto; display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-secondary); }
 .lg-bar { width: 96px; height: 8px; border-radius: 4px; background: linear-gradient(90deg, hsl(4 58% 33%), hsl(70 64% 38%), hsl(132 68% 40%)); }
 .lg-label { white-space: nowrap; }
+
+/* 本地库对照 */
+.hm-local { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: 8px; }
+
+/* 已入库方片：白描边 + 右下角小标（右上角会和名字打架） */
+.hm-tile.owned { box-shadow: inset 0 0 0 2px rgba(255,255,255,.55); }
+.tile-owned {
+  position: absolute; bottom: 3px; right: 4px; font-size: 9px; line-height: 1;
+  color: #0b0f14; background: rgba(255,255,255,.9); border-radius: 3px; padding: 2px 3px;
+}
+.owned-tag { color: #22c55e; font-weight: 700; }
+.known-tag { color: #e6a23c; font-weight: 700; }
+.miss-tag { color: var(--text-placeholder, #a8abb2); }
 
 /* 今日之星 */
 .hm-mover {
@@ -610,6 +784,9 @@ onBeforeUnmount(() => {
 .person-avatar-ph { display: flex; align-items: center; justify-content: center; font-weight: 700; color: #16a34a; }
 .person-name { font-size: 16px; font-weight: 700; color: var(--text-primary); }
 .person-meta { font-size: 12px; }
+.person-local { margin-top: 4px; }
+.person-actions { display: flex; gap: 8px; }
+.person-hint { font-size: 12px; line-height: 1.7; margin: 0; }
 .spark { width: 100%; height: 90px; background: var(--bg-hover, #f8fafc); border-radius: 8px; }
 .spark-axis { display: flex; justify-content: space-between; font-size: 11px; margin-top: -4px; }
 .person-link { font-size: 13px; color: var(--accent, #409eff); }

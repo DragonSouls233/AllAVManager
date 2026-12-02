@@ -81,6 +81,9 @@ api.interceptors.response.use(
       }
       return Promise.reject(error)
     }
+    // 单次请求可关掉全局错误提示：调用方自己会渲染空状态/提示
+    // （典型场景：未配置下载器时 /downloaders/status 返回 400）
+    if (error.config?.silent) return Promise.reject(error)
     const msg = error.response?.data?.detail || error.message || '请求失败'
     ElMessage.error(msg)
     return Promise.reject(error)
@@ -467,8 +470,10 @@ export const updatePlaylist = (id, data) => api.put(`/playlists/${id}`, data)
 export const deletePlaylist = (id) => api.delete(`/playlists/${id}`)
 export const addPlaylistItem = (id, data) => api.post(`/playlists/${id}/items`, data)
 export const removePlaylistItem = (id, itemId) => api.delete(`/playlists/${id}/items/${itemId}`)
-export const movePlaylistItem = (itemId, direction) =>
-  api.post(`/playlists/0/items/${itemId}/move`, { direction })
+// 🔴 2026-12-02 修：原先写死 `playlists/0/...`，且调用方把 item id 当成 playlist id 传进来
+// ⇒ 「上移/下移」永远 404。改成三段参数，由调用方传当前播放列表 id。
+export const movePlaylistItem = (playlistId, itemId, direction) =>
+  api.post(`/playlists/${playlistId}/items/${itemId}/move`, { direction })
 export const playPlaylist = (id) => api.post(`/playlists/${id}/play`)
 
 // 媒体修复（损坏/非 faststart 文件的 ffmpeg 修复，原文件先备份后替换）
@@ -950,9 +955,11 @@ export const getTvboxClientsGuide = () => api.get('/tvbox-config/clients-guide')
 // 对接 qBittorrent / Transmission / Aria2，统一 RESTful API
 export const getDownloaderConfig = () => api.get('/downloaders/config')
 export const updateDownloaderConfig = (data) => api.put('/downloaders/config', data)
-export const getDownloaderStatus = () => api.get('/downloaders/status')
+// 未配置激活下载器时后端会返回 400（「未配置激活的下载器…」），这是**可预期的业务状态**，
+// 页面自己会渲染空状态。加 silent 关掉全局红色 toast，避免一进页面就弹两个错。
+export const getDownloaderStatus = () => api.get('/downloaders/status', { silent: true })
 export const listDownloaderTasks = (status) =>
-  api.get('/downloaders/tasks', { params: { status } })
+  api.get('/downloaders/tasks', { params: { status }, silent: true })
 export const addDownloaderTask = (data) => api.post('/downloaders/tasks', data)
 export const cancelDownloaderTask = (taskId) => api.delete(`/downloaders/tasks/${taskId}`)
 export const pauseDownloaderTask = (taskId) => api.post(`/downloaders/tasks/${taskId}/pause`)
