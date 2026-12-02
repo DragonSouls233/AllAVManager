@@ -33,6 +33,32 @@ from app.utils.module_helper import get_module_model, get_module_session
 logger = logging.getLogger(__name__)
 
 
+def cover_if_exists(url) -> Optional[str]:
+    """封面地址兜底：本地绝对路径但文件不存在 → None。
+
+    订阅页会把 cover_url 直接渲染成 `<img src>`（本地路径走 /files/proxy），
+    如果库里记的封面文件已被删/盘掉线，浏览器每次进页面都会打一批 404
+    （实测 X:\\LTX、W:\\经典名录 两批）。这里在出口处判一次存在性，
+    不存在就返回 None，前端自然走占位图。
+
+    远程 URL（http/https）与路由式路径（/api/...）原样返回；
+    相对路径不判存在性（可能是前端拼接的）。
+    """
+    if not url:
+        return None
+    s = str(url).strip()
+    if not s:
+        return None
+    if s.startswith(("http://", "https://", "/")):
+        return s
+    try:
+        if os.path.isabs(s) and not os.path.exists(s):
+            return None
+    except OSError:
+        return None
+    return s
+
+
 def _get_subs_models(module: str):
     """获取演员订阅所需的模块模型"""
     return {
@@ -451,7 +477,7 @@ async def list_new_movies_for_subscription(
     entries = [
         {
             "id": r.id, "code": r.code, "title": r.title,
-            "cover_url": r.cover_url, "release_date": r.release_date,
+            "cover_url": cover_if_exists(r.cover_url), "release_date": r.release_date,
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "actor_name": r.actor_name,
             "is_chinese": bool(r[-1]) if has_cn else False,

@@ -101,7 +101,6 @@ async def _recount_actor_movie_count(session, actor_name: str) -> int:
     )) or 0
 
 
-
 # ========== 对比查重 ==========
 
 
@@ -212,15 +211,25 @@ async def list_actors(
     search: Optional[str] = Query(None, description="按名称/别名模糊搜索"),
     nationality: Optional[str] = Query(None, description="按国籍精确过滤"),
     profile_status: Optional[str] = Query(None, description="资料状态 pending/scraped/failed"),
+    performer_type: Optional[str] = Query(
+        None, description="身份过滤 pornstar(职业)/model(素人)/unknown(未知)；空=全部"),
     sort_by: str = Query("movie_count", description="排序字段 movie_count/name/created_at"),
     sort_dir: str = Query("desc", description="asc/desc"),
 ):
-    """列出 PORNHub 演员列表（支持分页/搜索/排序/国籍/资料状态）"""
+    """列出 PORNHub 演员列表（支持分页/搜索/排序/国籍/资料状态/身份）。
+
+    🔴 2026-12-02：新增身份区分。PornHub 用两套路由表示身份 —— `/pornstar/` 是职业演员、
+    `/model/` 是认证模特（素人向），本库两者的 `profile_url` 都留着，按路由判即可。
+    同时把「今天的榜单名次」挂到每个演员上，实现「从演员库看谁在榜」的反向视角。
+    """
     db = get_pornhub_db()
     session = await db.get_session()
     try:
-        from app.db.pornhub_models import PornhubActor
+        from app.db.pornhub_models import PornhubActor, HotmapSnapshot
         from sqlalchemy import select, func, or_
+        from app.utils.pornhub_actor_type import (
+            PERSONA_LABELS, performer_slug, performer_type as _ptype,
+        )
 
         filters = []
         if search:
@@ -232,6 +241,15 @@ async def list_actors(
             filters.append(PornhubActor.nationality == nationality)
         if profile_status:
             filters.append(PornhubActor.profile_status == profile_status)
+        # 身份过滤直接用 URL 路由做 SQL 条件（避免把全表拉进 Python 再筛）
+        if performer_type == "pornstar":
+            filters.append(PornhubActor.profile_url.like("%/pornstar/%"))
+        elif performer_type == "model":
+            filters.append(PornhubActor.profile_url.like("%/model/%"))
+        elif performer_type == "unknown":
+            filters.append(or_(PornhubActor.profile_url.is_(None),
+                               ~PornhubActor.profile_url.like("%/pornstar/%")
+                               & ~PornhubActor.profile_url.like("%/model/%")))
 
         # 统计总数
         total_stmt = select(func.count(PornhubActor.id))
@@ -253,8 +271,31 @@ async def list_actors(
         result = await session.execute(stmt)
         actors = result.scalars().all()
 
-        return {"total": total, "items": [
-            {
+        # 最新一天的榜单（slug → 名次/播放量），用于反向视角
+        latest_date = (await session.execute(
+            select(func.max(HotmapSnapshot.snapshot_date))
+        )).scalar()
+        board = {}
+        if latest_date:
+            rows = (await session.execute(
+                select(HotmapSnapshot.slug, HotmapSnapshot.name,
+                       HotmapSnapshot.rank, HotmapSnapshot.total_views)
+                .where(HotmapSnapshot.snapshot_date == latest_date)
+            )).all()
+            for r in rows:
+                board[(r.slug or "").lower()] = r
+                if r.name:
+                    board.setdefault(("name:" + str(r.name).strip().lower()), r)
+
+        items = []
+        for a in actors:
+            ptype = _ptype(getattr(a, "profile_url", None))
+            slug = performer_slug(getattr(a, "profile_url", None))
+            hit = board.get(slug) or board.get("name:" + str(a.name or "").strip().lower())
+            # 榜单只收 /pornstar/（职业演员）⇒ 在榜但本地 URL 缺失的，类型直接判职业
+            if ptype == "unknown" and hit is not None:
+                ptype = "pornstar"
+            items.append({
                 "id": a.id, "name": a.name, "alias": a.alias, "name_en": a.name_en,
                 "nationality": a.nationality, "avatar_url": a.avatar_url,
                 "profile_url": getattr(a, "profile_url", None),
@@ -262,9 +303,16 @@ async def list_actors(
                 "movie_count": a.movie_count, "source": a.source,
                 "module_type": "pornhub",
                 "created_at": str(a.created_at) if a.created_at else None,
-            }
-            for a in actors
-        ]}
+                "performer_type": ptype,
+                "performer_type_label": PERSONA_LABELS.get(ptype, "未知"),
+                "performer_slug": slug,
+                "hotmap": ({
+                    "date": latest_date,
+                    "rank": hit.rank,
+                    "total_views": hit.total_views,
+                } if hit else None),
+            })
+        return {"total": total, "items": items, "hotmap_date": latest_date}
     finally:
         await session.close()
 
@@ -2533,9 +2581,10 @@ async def hotmap_board(
     mode: str = Query("rising", description="rising / gems / celebs"),
     gender: str = Query("female", description="female / male"),
     window: str = Query("1d", description="1d / 7d / 30d"),
+    performer_type: str = Query("pornstar", description="pornstar(职业榜) / model(素人/模特榜)"),
 ):
     """算一份榜单：分档 + 增速 + 百分位。"""
-    from app.services.pornhub_hotmap import MODES, WINDOWS, GENDERS, build_board
+    from app.services.pornhub_hotmap import MODES, WINDOWS, GENDERS, PH_TYPES, build_board
 
     if mode not in MODES:
         raise HTTPException(status_code=400, detail=f"mode 必须是 {list(MODES)} 之一")
@@ -2543,8 +2592,11 @@ async def hotmap_board(
         raise HTTPException(status_code=400, detail=f"window 必须是 {list(WINDOWS)} 之一")
     if gender not in GENDERS:
         raise HTTPException(status_code=400, detail=f"gender 必须是 {list(GENDERS)} 之一")
+    if performer_type not in PH_TYPES:
+        raise HTTPException(status_code=400, detail=f"performer_type 必须是 {list(PH_TYPES)} 之一")
     try:
-        return await build_board(mode=mode, gender=gender, window=window)
+        return await build_board(mode=mode, gender=gender, window=window,
+                                 performer_type=performer_type)
     except Exception as e:
         logger.exception("hotmap board 失败")
         raise HTTPException(status_code=500, detail=str(e))
@@ -2555,27 +2607,31 @@ async def hotmap_refresh(
     background_tasks: BackgroundTasks,
     gender: str = Query("female", description="female / male"),
     limit: int = Query(100, ge=1, le=500, description="抓多少个演员（每人一次请求，建议 ≤100）"),
+    list_type: str = Query("both", description="both(默认，职业+模特一起抓) / pornstar / model"),
 ):
     """后台抓一轮榜单快照。
 
+    榜单页里职业(`/pornstar/`)与模特(`/model/`)混排，一次抓全，落库按类型分开存。
     ⚠️ 串行 + 1.2s 限速：limit=100 约 3-5 分钟。抓取进度看服务日志
     `[hotmap] 完成 ...` 或 `GET /hotmap/status` 里的 last_run。
     """
-    from app.services.pornhub_hotmap import GENDERS, refresh_hotmap
+    from app.services.pornhub_hotmap import GENDERS, PH_TYPES, refresh_hotmap
 
     if gender not in GENDERS:
         raise HTTPException(status_code=400, detail=f"gender 必须是 {list(GENDERS)} 之一")
+    if list_type not in (*PH_TYPES, "both"):
+        raise HTTPException(status_code=400, detail=f"list_type 必须是 {list(PH_TYPES)} 或 both")
 
     async def _run():
         try:
-            await refresh_hotmap(gender=gender, limit=limit)
+            await refresh_hotmap(gender=gender, limit=limit, list_type=list_type)
         except Exception:
             logger.exception("hotmap 后台抓取失败")
 
     background_tasks.add_task(_run)
     return {
         "status": "started",
-        "message": f"已开始抓取 {gender} 榜单前 {limit} 位（后台进行，约 {max(1, limit // 30)} 分钟）",
+        "message": f"已开始抓取 {gender} 榜单前 {limit} 位（职业+模特混排，后台进行，约 {max(1, limit // 30)} 分钟）",
     }
 
 
@@ -2739,3 +2795,86 @@ async def batch_update_movies(payload: dict):
     finally:
         await session.close()
 
+
+@router.patch("/movies/{movie_id}")
+async def update_movie(movie_id: int, payload: dict):
+    """编辑单部影片的元数据（2026-12-01 补）。
+
+    🔴 前端 `src/api/pornhub.js::updatePornhubMovie` 一直在调 `PATCH /pornhub/movies/{id}`，
+    但后端从来没有这个路由（只有 GET）⇒ 详情页「编辑 → 保存」必然 405。
+    这里按前端表单实际提交的字段建白名单，顺便把 `actors` 映射到模型的 `actor` 文本列。
+    """
+    from sqlalchemy import select
+    from app.db.pornhub_models import PornhubMovie
+
+    if not payload:
+        raise HTTPException(status_code=400, detail="请求体为空")
+
+    # 前端 `actors`（复数）→ 模型 `actor`（逗号分隔文本）；其余同名字段直接写
+    field_map = {
+        "actors": "actor",
+        "actor": "actor",
+        "genre": "genre",
+    }
+    allowed = {
+        "code", "title", "original_title", "title_jp", "release_date", "duration",
+        "rating", "director", "maker", "studio", "series", "plot", "file_path",
+    }
+
+    db = get_pornhub_db()
+    session = await db.get_session()
+    try:
+        movie = (await session.execute(
+            select(PornhubMovie).where(PornhubMovie.id == movie_id)
+        )).scalar_one_or_none()
+        if not movie:
+            raise HTTPException(status_code=404, detail="影片不存在")
+
+        updated = {}
+        for key, raw in payload.items():
+            target = field_map.get(key, key)
+            if target in allowed:
+                if target == "code":
+                    val = (raw or "").strip()
+                    if not val:
+                        raise HTTPException(status_code=400, detail="code 不能为空")
+                elif target == "duration":
+                    try:
+                        val = int(raw) if raw not in (None, "") else None
+                    except (TypeError, ValueError):
+                        val = None
+                elif target == "rating":
+                    try:
+                        val = float(raw) if raw not in (None, "") else None
+                    except (TypeError, ValueError):
+                        val = None
+                else:
+                    val = (str(raw).strip() or None) if raw is not None else None
+                setattr(movie, target, val)
+                updated[target] = val
+            elif target == "actor":
+                movie.actor = (str(raw).strip() or None) if raw is not None else None
+                updated["actor"] = movie.actor
+        await session.commit()
+        logger.info("[pornhub] 编辑影片 id=%s 字段=%s", movie_id, list(updated))
+        return {"status": "ok", "id": movie_id, "updated": updated}
+    finally:
+        await session.close()
+
+
+# ========== 重载 NFO（2026-12-01 补）==========
+# 前端 MovieDetail 的「重载 NFO」按钮对所有模块都调这个路由，
+# 此前只有 fc2 / uncensored / 通用 movies.py 有 ⇒ 这四个模块点了 404。
+
+@router.post("/movies/{movie_id}/reload-nfo")
+async def reload_pornhub_movie_nfo(movie_id: int):
+    """按库里现有元数据重写影片同目录下的 NFO。"""
+    from app.db.pornhub_models import PornhubMovie
+    from app.services.movie_nfo import regenerate_movie_nfo
+
+    db = get_pornhub_db()
+    session = await db.get_session()
+    try:
+        return await regenerate_movie_nfo(session, PornhubMovie, movie_id)
+    finally:
+        await session.close()

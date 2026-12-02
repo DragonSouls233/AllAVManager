@@ -35,17 +35,20 @@ except Exception:
     pass
 
 # =============================================================================
-# 强制禁用 curl_cffi，统一走 httpx（2026-10-12）
+# curl_cffi 开关（2026-10-12 强制禁用 → 2026-12-02 恢复默认启用）
 # -----------------------------------------------------------------------------
-# 服务器运行在 Python 3.14.7 下，curl_cffi 0.16.3 的预编译原生扩展在此版本会
-# 随机抛出 "initializer for ctype 'void *' must be a cdata pointer, not NoneType"
-# （见 app/utils/http_client.py:383-387 的注释）。该崩溃会让整批刮削直接判失败，
-# 且 http_client 的自动降级逻辑无法稳定兜住，PORNHUB 补丁刮削因此 0 成功/652 失败。
-# 实测：设 MDCX_DISABLE_CURL_CFFI=1 后，httpx 经同一代理可正常访问 pornhub.com
-# （HTTP 200，已删视频正确返回 410）。故在此进程最早阶段强制禁用 curl_cffi，
-# 让全部模块走 httpx 降级通道，彻底消除该崩溃。
-# 若未来 curl_cffi 原生库修复，删掉本段即可恢复浏览器指纹模拟。
-os.environ["MDCX_DISABLE_CURL_CFFI"] = os.environ.get("MDCX_DISABLE_CURL_CFFI", "1")
+# 历史：服务器跑 Python 3.14.7 + curl_cffi 0.16.3 时，预编译原生扩展会随机抛
+# "initializer for ctype 'void *' must be a cdata pointer, not NoneType"，
+# 整批刮削直接判失败，当时只能强制禁用、全量走 httpx 降级。
+#
+# 2026-12-02 复测：升级到 curl_cffi 0.17.0 后，同一台机器（Python 3.14.7）
+# 同步 5 次 + AsyncSession 8 次请求全部成功，不再出现该崩溃 ⇒ 恢复默认启用，
+# 重新拿到浏览器指纹模拟（PornHub / Cloudflare 站点成功率显著更高）。
+#
+# 需要临时退回 httpx 时，显式设置环境变量即可，不需要改代码：
+#     set MDCX_DISABLE_CURL_CFFI=1
+# 若再次出现 0xC0000005 访问冲突，按 app/utils/http_client.py 顶部的降级说明处理。
+# 注意：这里不再写入任何默认值 —— http_client 在各请求点直接读该环境变量。
 
 # =============================================================================
 # 启动引导日志（必须在导入任何 app.* 模块之前执行）

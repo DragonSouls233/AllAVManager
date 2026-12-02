@@ -785,3 +785,127 @@ async def get_chinese_external_play_url(movie_id: int, request: _Request, protoc
             return {"protocol": "direct", "play_url": movie.file_path, "player_command": movie.file_path, "copy_text": movie.file_path}
     finally:
         await session.close()
+
+
+# ========== 影片编辑（2026-12-01 补）==========
+# 前端 `MovieDetail.vue` 的「编辑 → 保存」对 pornhub/western/chinese 走同一张表单，
+# 调的都是 `PATCH /{module}/movies/{id}`；此前只有 GET ⇒ 保存必 405。
+# 字段白名单与类型转换统一在 app/services/movie_edit.py。
+
+@router.patch("/movies/{movie_id}")
+async def update_chinese_movie(movie_id: int, payload: dict):
+    from sqlalchemy import select
+    from app.db.chinese_models import ChineseMovie
+    from app.services.movie_edit import apply_movie_edits
+
+    db = get_chinese_db()
+    session = await db.get_session()
+    try:
+        movie = (await session.execute(
+            select(ChineseMovie).where(ChineseMovie.id == movie_id)
+        )).scalar_one_or_none()
+        if not movie:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        updated = apply_movie_edits(movie, payload)
+        await session.commit()
+        logger.info("[chinese] 编辑影片 id=%s 字段=%s", movie_id, list(updated))
+        return {"status": "ok", "id": movie_id, "updated": updated}
+    finally:
+        await session.close()
+
+
+# ========== 重载 NFO（2026-12-01 补）==========
+# 前端 MovieDetail 的「重载 NFO」按钮对所有模块都调这个路由，
+# 此前只有 fc2 / uncensored / 通用 movies.py 有 ⇒ 这四个模块点了 404。
+
+@router.post("/movies/{movie_id}/reload-nfo")
+async def reload_chinese_movie_nfo(movie_id: int):
+    """按库里现有元数据重写影片同目录下的 NFO。"""
+    from app.db.chinese_models import ChineseMovie
+    from app.services.movie_nfo import regenerate_movie_nfo
+
+    db = get_chinese_db()
+    session = await db.get_session()
+    try:
+        return await regenerate_movie_nfo(session, ChineseMovie, movie_id)
+    finally:
+        await session.close()
+
+
+# ========== 相关推荐（2026-12-02 补）==========
+# 前端 MovieDetail 对所有模块都调 `/movies/{id}/related`；jav / fc2 有，中文没有
+# ⇒ 前端 `.catch(() => null)` 吞掉 404，详情页「相关推荐」永远空白。
+# 逻辑与 jav_routes 的同名接口一致：同演员 / 同系列 / 同类别，各取 12 部去重。
+
+@router.get("/movies/{movie_id}/related")
+async def get_chinese_related_movies(movie_id: int):
+    """相关推荐：同演员 / 同系列 / 同类别。"""
+    from sqlalchemy import select, or_, and_
+    from app.db.chinese_models import ChineseMovie
+
+    db = get_chinese_db()
+    session = await db.get_session()
+    try:
+        movie = await session.get(ChineseMovie, movie_id)
+        if not movie:
+            raise HTTPException(status_code=404, detail="影片不存在")
+
+        related_ids = {movie_id}
+        actor_movies: list[dict] = []
+        series_movies: list[dict] = []
+        genre_movies: list[dict] = []
+        limit = 12
+
+        def _brief(m):
+            return {
+                "id": m.id, "code": m.code, "title": m.title,
+                "module_type": "chinese", "cover_url": m.cover_url,
+            }
+
+        if movie.actor:
+            names = [a.strip() for a in movie.actor.split(",") if a.strip()]
+            if names:
+                stmt = (
+                    select(ChineseMovie)
+                    .where(and_(or_(*[ChineseMovie.actor.contains(n) for n in names]),
+                                ChineseMovie.id != movie_id))
+                    .order_by(ChineseMovie.id.desc()).limit(limit)
+                )
+                for m in (await session.execute(stmt)).scalars().all():
+                    if m.id not in related_ids:
+                        related_ids.add(m.id)
+                        actor_movies.append(_brief(m))
+
+        if movie.series:
+            stmt = (
+                select(ChineseMovie)
+                .where(and_(ChineseMovie.series == movie.series,
+                            ChineseMovie.id != movie_id))
+                .order_by(ChineseMovie.id.desc()).limit(limit)
+            )
+            for m in (await session.execute(stmt)).scalars().all():
+                if m.id not in related_ids:
+                    related_ids.add(m.id)
+                    series_movies.append(_brief(m))
+
+        if movie.genre:
+            parts = [g.strip() for g in movie.genre.split(",") if g.strip()][:5]
+            if parts:
+                stmt = (
+                    select(ChineseMovie)
+                    .where(and_(or_(*[ChineseMovie.genre.contains(g) for g in parts]),
+                                ChineseMovie.id != movie_id))
+                    .order_by(ChineseMovie.id.desc()).limit(limit)
+                )
+                for m in (await session.execute(stmt)).scalars().all():
+                    if m.id not in related_ids:
+                        related_ids.add(m.id)
+                        genre_movies.append(_brief(m))
+
+        return {
+            "actor_movies": actor_movies[:limit],
+            "series_movies": series_movies[:limit],
+            "genre_movies": genre_movies[:limit],
+        }
+    finally:
+        await session.close()

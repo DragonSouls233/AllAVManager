@@ -30,6 +30,11 @@ from typing import Iterable, Optional
 logger = logging.getLogger(__name__)
 
 TOP_LIST_URL = "https://www.pornhub.com/pornstars?o=mv&gender={gender}"
+# 认证模特 / 素人榜（Amateur models）—— 与 /pornstars 是两个独立目录
+MODEL_LIST_URL = "https://www.pornhub.com/models?o=mv&gender={gender}"
+LIST_URLS = {"pornstar": TOP_LIST_URL, "model": MODEL_LIST_URL}
+PH_TYPES = ("pornstar", "model")
+TYPE_LABELS = {"pornstar": "职业演员", "model": "认证模特"}
 PROFILE_URL = "https://www.pornhub.com/pornstar/{slug}"
 PH_HOST = "https://www.pornhub.com"
 
@@ -59,6 +64,8 @@ _LIST_BLOCK_RE = re.compile(
     r'id="popularPornstars"(.*?)</ul>', re.S | re.I
 )
 _SLUG_RE = re.compile(r'href="[^"]*?/pornstar/([^"/?#]+)', re.I)
+# 榜单页里职业(`/pornstar/`)与模特(`/model/`)混排，一次抓全
+_SLUG_ANY_RE = re.compile(r'href="[^"]*?/(pornstar|model)/([^"/?#]+)', re.I)
 _H1_RE = re.compile(r"<h1[^>]*>(.*?)</h1>", re.S | re.I)
 _OG_TITLE_RE = re.compile(
     r'<meta[^>]*property="og:title"[^>]*content="([^"]+)"', re.S | re.I
@@ -89,27 +96,37 @@ def _strip_tags(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text or "")).strip()
 
 
-def parse_top_slugs(html: str, limit: int = 500) -> list[str]:
-    """从 top 榜 HTML 里取官方 slug 列表（保序去重）。
+def parse_top_entries(html: str, limit: int = 500) -> list[tuple[str, str]]:
+    """从 top 榜 HTML 里取 `(slug, 类型)` 列表（保序去重）。
 
-    🔴 关键：slug 来自 `href`，不是从名字推的。PornHub 的 slug 与显示名
-    并不总是同构（带数字后缀、撇号、连字符差异），按名字猜必然错。
+    🔴 2026-12-02 实测：PornHub 的 `/pornstars` 目录页标题就是
+    "Famous Female Pornstars and Models" —— **同一页里职业演员(`/pornstar/`)和
+    认证模特(`/model/`)是混排的**（实测 109 条 pornstar + 34 条 model）。
+    `/models` 是 404，没有独立的素人目录页。
+
+    所以这里两种路由都认，类型由链接路由决定；这正是「榜单里谁是素人谁是模特」的答案。
     """
     if not html:
         return []
     block_match = _LIST_BLOCK_RE.search(html)
     block = block_match.group(1) if block_match else html
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     seen: set[str] = set()
-    for slug in _SLUG_RE.findall(block):
+    for ptype, slug in _SLUG_ANY_RE.findall(block):
+        ptype = ptype.lower()
         slug = slug.strip()
         if not slug or slug in seen:
             continue
         seen.add(slug)
-        out.append(slug)
+        out.append((slug, ptype))
         if len(out) >= limit:
             break
     return out
+
+
+def parse_top_slugs(html: str, limit: int = 500, list_type: str = "pornstar") -> list[str]:
+    """兼容旧调用：只取某一类型的 slug（保序去重）。"""
+    return [s for s, t in parse_top_entries(html, limit) if t == list_type]
 
 
 def parse_views(html: str) -> Optional[int]:
@@ -266,6 +283,15 @@ def compute_board(
         ):
             if not it.get("rank"):
                 it["rank"] = i
+
+    # 各分档各有多少条 —— 前端据此提示「当前档位没数据，去看哪一档」。
+    # 典型场景：只抓了榜单前 100 位时，第 51-250 的「上升新星」是空的，
+    # 但页面默认就停在这一档 ⇒ 用户看到一片空白以为坏了。
+    mode_counts = {
+        key: sum(1 for it in items if it["rank"] and lo2 <= it["rank"] <= hi2)
+        for key, (lo2, hi2) in MODES.items()
+    }
+
     items = [it for it in items if it["rank"] and lo <= it["rank"] <= hi]
 
     items.sort(key=lambda x: x["growth_pct"], reverse=True)
@@ -283,6 +309,7 @@ def compute_board(
             "gender": gender,
             "window": window,
             "mode": mode,
+            "mode_counts": mode_counts,
             "filtered_low_baseline": low_baseline,
             "filtered_no_baseline": no_baseline,
             "min_baseline_views": min_baseline,
@@ -319,34 +346,58 @@ async def _fetch_html(url: str, *, timeout: int = 30) -> Optional[str]:
         return None
 
 
-async def fetch_top_slugs(gender: str = "female", limit: int = 100,
-                          delay: float = DEFAULT_DELAY) -> list[str]:
-    """逐页抓 top 榜，直到拿满 limit 或翻完。"""
+async def fetch_top_entries(gender: str = "female", limit: int = 100,
+                            delay: float = DEFAULT_DELAY) -> list[tuple[str, str]]:
+    """逐页抓 top 榜，返回 [(slug, 类型)]，直到拿满 limit 或翻完。
+
+    职业与模特混在同一页（见 parse_top_entries 说明），所以只翻 `/pornstars`
+    一个目录即可，类型由每条链接的路由决定。
+    """
     if gender not in GENDERS:
         raise ValueError(f"gender 必须是 {GENDERS} 之一")
-    slugs: list[str] = []
+    base_url = TOP_LIST_URL
+    out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for page in range(1, 21):
-        url = TOP_LIST_URL.format(gender=gender)
+        url = base_url.format(gender=gender)
         if page > 1:
             url += f"&page={page}"
         html = await _fetch_html(url)
         if not html:
             break
-        part = parse_top_slugs(html, limit)
-        new = [s for s in part if s not in seen]
-        for s in new:
-            seen.add(s)
-            slugs.append(s)
-        if len(slugs) >= limit or not new:
+        new_count = 0
+        for slug, ptype in parse_top_entries(html, limit):
+            if slug in seen:
+                continue
+            seen.add(slug)
+            out.append((slug, ptype))
+            new_count += 1
+            if len(out) >= limit:
+                break
+        if len(out) >= limit or new_count == 0:
             break
         await asyncio.sleep(delay)
-    return slugs[:limit]
+    return out[:limit]
 
 
-async def fetch_profile(slug: str) -> Optional[dict]:
-    """抓单个演员资料页。失败返回 None（由调用方计入失败数）。"""
-    html = await _fetch_html(PROFILE_URL.format(slug=slug))
+async def fetch_top_slugs(gender: str = "female", limit: int = 100,
+                          delay: float = DEFAULT_DELAY,
+                          list_type: str | None = None) -> list[str]:
+    """兼容旧接口：只返回 slug（`list_type` 给定时按类型过滤）。"""
+    entries = await fetch_top_entries(gender, limit, delay)
+    if list_type in PH_TYPES:
+        entries = [e for e in entries if e[1] == list_type]
+    return [s for s, _ in entries]
+
+
+async def fetch_profile(slug: str, list_type: str = "pornstar") -> Optional[dict]:
+    """抓单个演员资料页。失败返回 None（由调用方计入失败数）。
+
+    资料页路由跟着榜单走：职业榜用 `/pornstar/`，素人榜用 `/model/`。
+    """
+    route = "model" if list_type == "model" else "pornstar"
+    url = f"https://www.pornhub.com/{route}/{slug}"
+    html = await _fetch_html(url)
     if not html:
         return None
     return parse_profile(html)
@@ -404,7 +455,8 @@ def _db():
 
 async def upsert_snapshot(session, *, snapshot_date: str, slug: str, name: str,
                           gender: str, rank: int, total_views: int,
-                          photo_url: str = "", country: str = "") -> None:
+                          photo_url: str = "", country: str = "",
+                          performer_type: str = "pornstar") -> None:
     """按 (日期, slug, 性别) 幂等写入；重复抓同一天只更新不新增。"""
     from sqlalchemy import select
     from app.db.pornhub_models import HotmapSnapshot
@@ -421,6 +473,7 @@ async def upsert_snapshot(session, *, snapshot_date: str, slug: str, name: str,
             snapshot_date=snapshot_date, slug=slug, name=name, gender=gender,
             rank=rank, total_views=total_views, photo_url=photo_url,
             country=country, created_at=datetime.now(),
+            performer_type=performer_type,
         ))
         return
     row.name = name or row.name
@@ -428,11 +481,18 @@ async def upsert_snapshot(session, *, snapshot_date: str, slug: str, name: str,
     row.total_views = total_views or row.total_views
     row.photo_url = photo_url or row.photo_url
     row.country = country or row.country
+    row.performer_type = performer_type or row.performer_type
 
 
 async def refresh_hotmap(gender: str = "female", limit: int = 100,
-                         delay: float = DEFAULT_DELAY) -> dict:
-    """抓一轮榜单并落库。串行 + 限速；重复调用会被锁挡掉。"""
+                         delay: float = DEFAULT_DELAY,
+                         list_type: str = "both") -> dict:
+    """抓一轮榜单并落库。串行 + 限速；重复调用会被锁挡掉。
+
+    榜单页里职业(`/pornstar/`)与模特(`/model/`)混排，一次抓全；
+    每种类型各自从第 1 名开始计数（rank 是「该类型内」的名次）。
+    `list_type` 仅为兼容旧调用保留。
+    """
     if gender not in GENDERS:
         raise ValueError(f"gender 必须是 {GENDERS} 之一")
     if _refresh_lock.locked():
@@ -443,14 +503,15 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
         snapshot_date = _today()
         result = {
             "status": "ok", "gender": gender, "snapshot_date": snapshot_date,
-            "requested": limit, "found": 0, "saved": 0, "failed": 0,
+            "list_type": "both", "requested": limit, "found": 0,
+            "saved": 0, "failed": 0, "by_type": {},
             "errors": [], "started_at": started.isoformat(timespec="seconds"),
             "finished_at": None,
         }
 
-        slugs = await fetch_top_slugs(gender, limit, delay=delay)
-        result["found"] = len(slugs)
-        if not slugs:
+        entries = await fetch_top_entries(gender, limit, delay)
+        result["found"] = len(entries)
+        if not entries:
             result["status"] = "error"
             result["errors"].append("榜单页没有解析到任何 slug（可能被 Cloudflare 拦截或改版）")
             result["finished_at"] = datetime.now().isoformat(timespec="seconds")
@@ -460,23 +521,28 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
         db = _db()
         session = await db.get_session()
         try:
-            for i, slug in enumerate(slugs, 1):
-                prof = await fetch_profile(slug)
+            type_counter = {"pornstar": 0, "model": 0}
+            for slug, ptype in entries:
+                type_counter[ptype] = type_counter.get(ptype, 0) + 1
+                rank = type_counter[ptype]
+                prof = await fetch_profile(slug, list_type=ptype)
                 if not prof:
                     result["failed"] += 1
                     if len(result["errors"]) < 10:
-                        result["errors"].append(f"{slug}: 资料页解析失败")
+                        result["errors"].append(f"{slug}({ptype}): 资料页解析失败")
                 else:
                     await upsert_snapshot(
                         session,
                         snapshot_date=snapshot_date, slug=slug,
                         name=prof.get("name") or slug, gender=gender,
-                        rank=i, total_views=prof.get("total_views") or 0,
+                        rank=rank, total_views=prof.get("total_views") or 0,
                         photo_url=prof.get("photo_url") or "",
                         country=prof.get("country") or "",
+                        performer_type=ptype,
                     )
                     result["saved"] += 1
-                if i % 21 == 0:
+                    result["by_type"][ptype] = result["by_type"].get(ptype, 0) + 1
+                if result["saved"] and result["saved"] % 21 == 0:
                     await session.commit()
                 await asyncio.sleep(delay)
             await session.commit()
@@ -512,34 +578,115 @@ async def _save_last_run(result: dict) -> None:
 
 # ────────────────────────── 查询 ──────────────────────────
 
-async def _load_rows(gender: str, since_days: int = 60) -> list[dict]:
-    from sqlalchemy import select
+async def _load_rows(gender: str, since_days: int = 60,
+                     performer_type: str | None = "pornstar") -> list[dict]:
+    from sqlalchemy import or_, select
     from app.db.pornhub_models import HotmapSnapshot
 
     floor = (date.today() - timedelta(days=since_days)).isoformat()
     db = _db()
     session = await db.get_session()
     try:
+        conds = [
+            HotmapSnapshot.gender == gender,
+            HotmapSnapshot.snapshot_date >= floor,
+        ]
+        if performer_type == "pornstar":
+            # 老数据没有 performer_type 列（NULL），一律视为职业榜 —— 否则加列后历史榜单会凭空消失
+            conds.append(or_(HotmapSnapshot.performer_type == "pornstar",
+                             HotmapSnapshot.performer_type.is_(None)))
+        elif performer_type in PH_TYPES:
+            conds.append(HotmapSnapshot.performer_type == performer_type)
         rows = (await session.execute(
-            select(HotmapSnapshot).where(
-                HotmapSnapshot.gender == gender,
-                HotmapSnapshot.snapshot_date >= floor,
-            )
+            select(HotmapSnapshot).where(*conds)
         )).scalars().all()
         return [{
             "snapshot_date": r.snapshot_date, "slug": r.slug, "name": r.name,
             "gender": r.gender, "rank": r.rank, "total_views": r.total_views,
             "photo_url": r.photo_url, "country": r.country,
+            "performer_type": r.performer_type or "pornstar",
         } for r in rows]
     finally:
         await session.close()
 
 
+def _slug_from_profile_url(url: str | None) -> str:
+    """从本地演员的 profile_url 里抠 slug（`/pornstar/x` 或 `/model/x/videos`）。"""
+    if not url:
+        return ""
+    m = re.search(r"/(?:pornstar|model)/([^/?#]+)", str(url), re.I)
+    return m.group(1).strip().lower() if m else ""
+
+
+async def attach_local_library(items: list[dict]) -> dict:
+    """给榜单条目挂上「本地库有没有这个人 / 有几部作品」。
+
+    匹配优先级：profile_url 里的 slug（最可靠）→ 演员名（忽略大小写）。
+    返回汇总 {"owned": n, "known": n, "missing": n}：
+      owned  本地有作品
+      known  本地有演员记录但 0 部作品
+      missing 本地完全没有
+    """
+    from sqlalchemy import select
+    from app.db.pornhub_models import PornhubActor
+
+    summary = {"owned": 0, "known": 0, "missing": 0}
+    if not items:
+        return summary
+
+    db = _db()
+    session = await db.get_session()
+    try:
+        actors = (await session.execute(
+            select(PornhubActor.id, PornhubActor.name, PornhubActor.profile_url,
+                   PornhubActor.movie_count)
+        )).all()
+    finally:
+        await session.close()
+
+    from app.utils.pornhub_actor_type import performer_type as _ptype
+
+    by_slug: dict[str, tuple] = {}
+    by_name: dict[str, tuple] = {}
+    for a in actors:
+        slug = _slug_from_profile_url(a.profile_url)
+        if slug:
+            by_slug.setdefault(slug, a)
+        if a.name:
+            by_name.setdefault(str(a.name).strip().lower(), a)
+
+    for it in items:
+        slug = (it.get("slug") or "").strip().lower()
+        name = (it.get("name") or "").strip().lower()
+        hit = by_slug.get(slug) or by_name.get(name)
+        if hit is None:
+            it["local"] = {"status": "missing"}
+            summary["missing"] += 1
+            continue
+        count = int(hit.movie_count or 0)
+        status = "owned" if count > 0 else "known"
+        it["local"] = {
+            "status": status,
+            "actor_id": hit.id,
+            "name": hit.name,
+            "movie_count": count,
+            "performer_type": _ptype(hit.profile_url),
+        }
+        summary[status] += 1
+
+    return summary
+
+
 async def build_board(mode: str = "rising", gender: str = "female",
-                      window: str = "1d") -> dict:
-    rows = await _load_rows(gender)
+                      window: str = "1d",
+                      performer_type: str = "pornstar") -> dict:
+    rows = await _load_rows(gender, performer_type=performer_type)
     board = compute_board(rows, mode=mode, gender=gender, window=window)
+    board["meta"]["performer_type"] = performer_type
+    board["meta"]["performer_type_label"] = TYPE_LABELS.get(performer_type, performer_type)
     board["meta"]["last_run"] = await get_meta("last_run")
+    # 与本地演员库挂钩：哪些已入库、哪些没有（对齐 LTX「已拥有 / 缺失」的体验）
+    board["meta"]["local_summary"] = await attach_local_library(board["items"])
     return board
 
 
@@ -555,19 +702,28 @@ async def get_status() -> dict:
             select(
                 HotmapSnapshot.snapshot_date,
                 HotmapSnapshot.gender,
+                HotmapSnapshot.performer_type,
                 func.count().label("n"),
-            ).group_by(HotmapSnapshot.snapshot_date, HotmapSnapshot.gender)
+            ).group_by(HotmapSnapshot.snapshot_date, HotmapSnapshot.gender,
+                       HotmapSnapshot.performer_type)
             .order_by(HotmapSnapshot.snapshot_date.desc())
         )).all()
-        dates = [{"date": d, "gender": g, "count": int(n)} for d, g, n in rows]
+        dates = [{"date": d, "gender": g, "type": t or "pornstar", "count": int(n)}
+                 for d, g, t, n in rows]
         total = (await session.execute(
             select(func.count()).select_from(HotmapSnapshot)
         )).scalar() or 0
+        # 按身份汇总（前端用来显示「职业榜 / 素人榜各多少条」）
+        by_type = {}
+        for d in dates:
+            by_type[d["type"]] = by_type.get(d["type"], 0) + d["count"]
         return {
             "total_rows": int(total),
             "dates": dates[:60],
             "day_count": len({d["date"] for d in dates}),
             "latest_date": dates[0]["date"] if dates else None,
+            "by_type": by_type,
+            "type_labels": TYPE_LABELS,
             "last_run": await get_meta("last_run"),
         }
     finally:
@@ -640,6 +796,7 @@ async def import_rows(rows: list[dict], source: str = "hotmap.cam") -> dict:
                 total_views=views,
                 photo_url=r.get("photo_url") or r.get("photo") or "",
                 country=r.get("country") or "",
+                performer_type=(r.get("performer_type") or "pornstar"),
             )
             saved += 1
             if i % 200 == 0:

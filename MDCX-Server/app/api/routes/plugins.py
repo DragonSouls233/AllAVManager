@@ -64,6 +64,108 @@ async def list_plugins(plugin_type: Optional[str] = None):
     return {"items": [_entry_to_dict(e) for e in entries]}
 
 
+# ===== Webhook（必须注册在 /{plugin_type}/{name} 之前，否则会被它吞掉）=====
+@router.get("/webhooks")
+async def list_webhooks():
+    """列出所有 Webhook"""
+    manager = get_webhook_manager()
+    return {
+        "items": [w.to_dict() for w in manager.list_webhooks()],
+        "supported_channels": [c.value for c in WebhookChannel],
+        "supported_events": SUPPORTED_EVENTS,
+        "supported_levels": [l.value for l in EventLevel],
+    }
+
+
+@router.post("/webhooks")
+async def create_webhook(body: WebhookCreate):
+    """创建 Webhook"""
+    manager = get_webhook_manager()
+    cfg = WebhookConfig(
+        id="",
+        name=body.name,
+        channel=WebhookChannel(body.channel) if body.channel in [c.value for c in WebhookChannel] else WebhookChannel.CUSTOM,
+        url=body.url,
+        token=body.token,
+        chat_id=body.chat_id,
+        bark_server=body.bark_server,
+        enabled=body.enabled,
+        events=body.events,
+        timeout=body.timeout,
+        extra=body.extra,
+    )
+    cfg = manager.add_webhook(cfg)
+    return cfg.to_dict()
+
+
+@router.put("/webhooks/{webhook_id}")
+async def update_webhook(webhook_id: str, body: WebhookUpdate):
+    """更新 Webhook"""
+    manager = get_webhook_manager()
+    data = body.model_dump(exclude_none=True)
+    cfg = manager.update_webhook(webhook_id, data)
+    if cfg is None:
+        raise HTTPException(404, "Webhook 不存在")
+    return cfg.to_dict()
+
+
+@router.delete("/webhooks/{webhook_id}")
+async def delete_webhook(webhook_id: str):
+    """删除 Webhook"""
+    manager = get_webhook_manager()
+    if not manager.delete_webhook(webhook_id):
+        raise HTTPException(404, "Webhook 不存在")
+    return {"ok": True}
+
+
+@router.post("/webhooks/{webhook_id}/test")
+async def test_webhook(webhook_id: str):
+    """测试 Webhook（发送测试通知）"""
+    manager = get_webhook_manager()
+    try:
+        success, msg = await manager.test_webhook(webhook_id)
+    except Exception as e:
+        raise HTTPException(500, str(e))
+    return {"success": success, "message": msg}
+
+
+class BroadcastRequest(BaseModel):
+    event: str
+    title: str
+    message: str
+    level: str = "info"
+    data: Optional[dict] = None
+
+
+@router.post("/webhooks/broadcast")
+async def broadcast_event(body: BroadcastRequest):
+    """广播事件到所有订阅的 Webhook"""
+    count = await notify_event(
+        event=body.event,
+        title=body.title,
+        message=body.message,
+        level=body.level,
+        data=body.data,
+    )
+    return {"sent": count}
+
+
+@router.get("/webhooks/history")
+async def webhook_history(webhook_id: Optional[str] = None, limit: int = 50):
+    """获取 Webhook 发送历史"""
+    manager = get_webhook_manager()
+    records = manager.list_history(webhook_id=webhook_id, limit=limit)
+    return {"items": [r.to_dict() for r in records]}
+
+
+@router.delete("/webhooks/history")
+async def clear_webhook_history():
+    """清空 Webhook 历史"""
+    manager = get_webhook_manager()
+    count = manager.clear_history()
+    return {"cleared": count}
+
+
 @router.get("/{plugin_type}/{name}")
 async def get_plugin_detail(plugin_type: str, name: str):
     """获取插件详情（含配置 + schema）"""

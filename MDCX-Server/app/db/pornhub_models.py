@@ -162,6 +162,8 @@ class HotmapSnapshot(PORNHUB_BASE):
     slug: Mapped[str] = mapped_column(String(160), index=True)
     name: Mapped[str | None] = mapped_column(String(240))
     gender: Mapped[str | None] = mapped_column(String(10), index=True)   # female / male
+    # pornstar = 职业演员榜（/pornstars）；model = 认证模特/素人榜（/models）
+    performer_type: Mapped[str | None] = mapped_column(String(12), default="pornstar", index=True)
     rank: Mapped[int | None] = mapped_column(Integer)                    # 榜单名次（1 起）
     total_views: Mapped[int | None] = mapped_column(BigInteger)          # 累计播放量
     photo_url: Mapped[str | None] = mapped_column(String(600))

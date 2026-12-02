@@ -92,7 +92,7 @@ async def check_actor(
                 "code": m.code,
                 "title": m.title,
                 "release_date": m.release_date,
-                "cover_url": m.cover_url,
+                "cover_url": svc.cover_if_exists(m.cover_url),
                 "is_chinese": bool(getattr(m, "is_chinese_flag", False)),
                 "upgrade_candidate": bool(getattr(m, "upgrade_candidate", False)),
             }

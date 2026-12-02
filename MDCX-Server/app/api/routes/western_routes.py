@@ -1000,3 +1000,48 @@ async def get_western_external_play_url(movie_id: int, request: _Request, protoc
             return {"protocol": "direct", "play_url": movie.file_path, "player_command": movie.file_path, "copy_text": movie.file_path}
     finally:
         await session.close()
+
+
+# ========== 影片编辑（2026-12-01 补）==========
+# 前端 `MovieDetail.vue` 的「编辑 → 保存」对 pornhub/western/chinese 走同一张表单，
+# 调的都是 `PATCH /{module}/movies/{id}`；此前只有 GET ⇒ 保存必 405。
+# 字段白名单与类型转换统一在 app/services/movie_edit.py。
+
+@router.patch("/movies/{movie_id}")
+async def update_western_movie(movie_id: int, payload: dict):
+    from sqlalchemy import select
+    from app.db.western_models import WesternMovie
+    from app.services.movie_edit import apply_movie_edits
+
+    db = get_western_db()
+    session = await db.get_session()
+    try:
+        movie = (await session.execute(
+            select(WesternMovie).where(WesternMovie.id == movie_id)
+        )).scalar_one_or_none()
+        if not movie:
+            raise HTTPException(status_code=404, detail="影片不存在")
+        updated = apply_movie_edits(movie, payload)
+        await session.commit()
+        logger.info("[western] 编辑影片 id=%s 字段=%s", movie_id, list(updated))
+        return {"status": "ok", "id": movie_id, "updated": updated}
+    finally:
+        await session.close()
+
+
+# ========== 重载 NFO（2026-12-01 补）==========
+# 前端 MovieDetail 的「重载 NFO」按钮对所有模块都调这个路由，
+# 此前只有 fc2 / uncensored / 通用 movies.py 有 ⇒ 这四个模块点了 404。
+
+@router.post("/movies/{movie_id}/reload-nfo")
+async def reload_western_movie_nfo(movie_id: int):
+    """按库里现有元数据重写影片同目录下的 NFO。"""
+    from app.db.western_models import WesternMovie
+    from app.services.movie_nfo import regenerate_movie_nfo
+
+    db = get_western_db()
+    session = await db.get_session()
+    try:
+        return await regenerate_movie_nfo(session, WesternMovie, movie_id)
+    finally:
+        await session.close()
