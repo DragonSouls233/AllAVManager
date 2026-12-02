@@ -37,7 +37,43 @@
 **分档**：头部 1-50、上升新星 51-250、遗珠 251-500。
 **配色**：档内按增速算百分位（0 红 → 1 绿），树图面积 = 增速。
 
-## 三、怎么用
+## 三、与本地库挂钩（2026-12-02）
+
+榜单只回答「谁在涨」，还要回答「我们有没有」——对齐 LTX 模块「已拥有 / 缺失」的体验：
+
+- 后端 `pornhub_hotmap.attach_local_library()` 给每条榜单挂 `local`：
+  先按 `profile_url` 里的 slug 匹配本地 `actors`，匹配不到再按演员名（忽略大小写）；
+- 三态：`owned`（本地有作品，带 `movie_count`）/ `known`（有演员记录但 0 部）/ `missing`（完全没有）；
+- 返回汇总 `meta.local_summary = {owned, known, missing}`；
+- 前端：方片白描边 + 右下角「已有」小标、明细表「本地」列、顶部三个计数、
+  「只看未入库」过滤、「复制未入库名单」（`名字 | 主页` 逐行）；
+- 点已入库的人，抽屉里直接给「打开本地演员页」按钮（跳 `/pornhub/actors/{id}`）。
+
+## 四、身份区分与反向视角（2026-12-02 追加）
+
+**身份**：PornHub 用两套路由表示身份，本地 `profile_url` 里就带着，不需要额外抓取：
+
+- `/pornstar/{slug}` → 职业演员（`pornstar`）
+- `/model/{slug}` → 认证模特 / 自上传（`model`，素人向）
+- 判不出来 → `unknown`（不猜）
+
+实现：`app/utils/pornhub_actor_type.py`；演员列表接口新增 `performer_type` 过滤参数，
+演员库新增「身份」下拉与列标签。当前库分布：职业 58 / 素人 978 / 未知 393。
+
+**榜单侧同步区分**（2026-12-02 补）：`/pornstars` 目录页标题就是
+"Famous Female Pornstars and Models"，**同一页里职业(`/pornstar/`)和模特(`/model/`)混排**
+（实测一页 109 条职业 + 34 条模特；`/models` 是 404，没有独立素人目录）。
+所以抓取时两种路由都解析，`performer_type` 落库，rank 按「各自类型内」计数；
+榜单页顶部可在「职业演员 / 认证模特」之间切换。此前只解析 `/pornstar/` 链接，
+素人被整批丢弃——这正是演员库（978 素人）和榜单匹配不上的原因。
+
+> 榜单只收 `/pornstar/`，所以「在榜但本地 URL 缺失」的演员会被判为职业。
+
+**反向视角**：`GET /pornhub/actors` 每条现在带 `hotmap: {date, rank, total_views}`，
+演员库表格新增「榜单」列（`#19` 这种），点它跳到 `/pornhub/hotmap?slug=xxx`，
+榜单页读 `?slug=` 自动打开该演员的走势抽屉 —— 从「我的人」直接看「他在不在榜、第几」。
+
+## 五、怎么用
 
 1. 进 **媒体库 → PORNHub · 榜单**（`/#/pornhub/hotmap`）。
 2. 选「抓 100 位」→「抓取今日榜单」，后台跑，页面每 5 秒轮询状态，完成后自动刷新。
@@ -48,7 +84,7 @@
 > ⚠️ 抓取依赖 PornHub 出网（项目自带 xray 代理 + curl_cffi 指纹）。
 > 如果服务器无法访问 `www.pornhub.com`，页面会显示空状态，先排查代理。
 
-## 四、接口
+## 六、接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -58,7 +94,7 @@
 | GET | `/api/v1/pornhub/hotmap/performer/{slug}` | 单人播放量历史 |
 | POST | `/api/v1/pornhub/hotmap/import` | 导入 `{rows:[...]}`，兼容 hotmap.cam `data.json` |
 
-## 五、演员主页 URL 整改（修「演员不存在」）
+## 七、演员主页 URL 整改（修「演员不存在」）
 
 实测本机 `data/database/pornhub.db` 的 633 位演员：
 
@@ -86,7 +122,7 @@
 > 规范化只保证「URL 形态是对的」，不保证这人真的还在 PornHub。
 > 源站下架/改名/地区封锁属于真·不存在，只能靠 `profile_status` 标记。
 
-## 六、验证记录
+## 八、验证记录
 
 - `tests/test_pornhub_hotmap_2026-12-01.py`：35 项全通过（解析 / 计算 / 分档 /
   百分位 / URL 规范化 / ORM 建表）。
@@ -95,7 +131,7 @@
 - 前端：`vite build` 通过；Playwright mock API 渲染 110 块树图、抽屉、空状态、
   演员库修复对话框（截图见 `qa-browser-shots/hotmap-2026-12-01/`）。
 
-## 七、部署
+## 九、部署
 
 1. 后端 4 个文件覆盖到服务器并重启：`pornhub_models.py`、`pornhub_hotmap.py`、
    `pornhub_actor_urlfix.py`、`pornhub_routes.py`。新表由 `ModuleDatabase.init()` 的
@@ -104,7 +140,7 @@
    并复制产物到服务器 `static/`，浏览器硬刷新。
 3. 首次进榜单页先抓一次建基线；第二天再抓一次才有增速。
 
-## 八、已知限制
+## 十、已知限制
 
 - 榜单只覆盖 PornHub 官方 `/pornstar/{slug}` 路由；只在 `/model/` 下的素人/自上传
   演员不会出现在 top 榜（它们本来也不进官方榜单）。

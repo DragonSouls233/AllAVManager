@@ -125,6 +125,13 @@ tmp_*.log
 tmp_*.js
 tmp_*.json
 tmp_*.md
+# LTX 站点逆向诊断产物：站点 HTML 快照（~1MB）、浏览器 profile（含缓存）、
+# 探测输出 JSON —— 只保留可复用的 test_ltx_*.py 脚本入库。
+tests/_scratch/_edge_ltx_profile/
+tests/_scratch/*.html
+tests/_scratch/*_out.json
+tests/_scratch/*_out.txt
+
 # 一次性调试/诊断脚本（下划线开头，git 默认不忽略）
 .db_*.py
 .diag_*.py
