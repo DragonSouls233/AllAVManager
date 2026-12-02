@@ -8,6 +8,7 @@ JAV 有码模块 API 路由
 """
 
 import asyncio
+import asyncio as _asyncio  # 2026-12-02 LTX 片单路由统一使用此别名
 import logging
 import re
 # 🔴 2026-10-04 修复：模块顶层的 `_pick_video_dir()` 在签名和函数体里用了裸 `Path`，
@@ -3763,7 +3764,17 @@ def _fetch_ltx_catalog_sync(
             _time.sleep(wait)
         client = LtxClient(cookie, proxy, timeout=max(15, int(per_timeout or 60)))
         try:
-            return client.fetch_catalog()
+            data = client.fetch_catalog()
+            # 2026-12-02：复用同一加密会话顺带拉公开片单广场，不额外握手
+            # （站点握手有 1 次/分钟限流 + WAF，重建会话会 403）。
+            # 片单失败绝不能拖垮主片库快照，所以就地吞掉并留痕。
+            try:
+                data["lists"] = client.fetch_lists()
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[ltx] 片单快照失败（不影响影片库）: %s: %s",
+                               type(e).__name__, str(e)[:160])
+                data["lists"] = []
+            return data
         except LtxAuthError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -3789,8 +3800,19 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
         ltx_archive.record_sync_result(False, None, None, None, attempts, err)
         raise RuntimeError(err)
 
-    n = ltx_archive.upsert_items(data["items"], data.get("updated_at"))
+    # 2026-12-02：站点顶层 genres 是 223 个题材的中/英/日映射，传入后
+    # item.genres 的 ID 会在落库时翻成中文标签（缺映射则跳过，不猜）。
+    n = ltx_archive.upsert_items(
+        data["items"], data.get("updated_at"), data.get("genres")
+    )
     ltx_archive.save_avatars(data.get("avatars") or {})
+    # 片单快照（容错：失败不影响主快照结果）
+    lists_stat = {"lists": 0, "items": 0, "skipped": 0}
+    try:
+        lists_stat = ltx_archive.upsert_remote_lists(data.get("lists") or [])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[ltx] 片单落库失败（不影响影片库）: %s: %s",
+                       type(e).__name__, str(e)[:160])
     started = ltx_archive.start_download()
     # 2026-11-13：线上有字幕链接的 LTX 影片 → jav 库 has_subtitle=1，
     # 使 LTX 影片库封面统一显示字幕徽标（与本地 SRT 判定共用该字段，前端零改动）。
@@ -3811,6 +3833,7 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
         "synced_at": st.get("at"),
         "covers_started": started,
         "subtitles_marked": subtitles_marked,
+        "lists_synced": lists_stat,
         "dir": str(ltx_archive.archive_dir()),
     }
 
@@ -3948,6 +3971,90 @@ async def get_ltx_actor(name: str = Query(..., description="演员名")):
     return await _asyncio.to_thread(ltx_archive.actor_items, name)
 
 
+# ---------------- LTX 片单（2026-12-02，本地片单，与站点账号无关） ----------------
+class LtxPlaylistCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=80, description="片单名称")
+    description: str = Field("", max_length=300, description="说明")
+
+
+class LtxPlaylistUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=80, description="片单名称")
+    description: Optional[str] = Field(None, max_length=300, description="说明")
+
+
+class LtxPlaylistCode(BaseModel):
+    code: str = Field(..., min_length=1, max_length=64, description="番号")
+
+
+@router.get("/ltx-playlists")
+async def list_ltx_playlists():
+    from app.services import ltx_archive
+
+    return {"lists": await _asyncio.to_thread(ltx_archive.list_playlists)}
+
+
+@router.post("/ltx-playlists", status_code=201)
+async def create_ltx_playlist(req: LtxPlaylistCreate):
+    from app.services import ltx_archive
+
+    try:
+        return await _asyncio.to_thread(ltx_archive.create_playlist, req.name, req.description)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/ltx-playlists/{list_id}")
+async def update_ltx_playlist(list_id: int, req: LtxPlaylistUpdate):
+    from app.services import ltx_archive
+
+    try:
+        return await _asyncio.to_thread(
+            ltx_archive.update_playlist, list_id, req.name, req.description
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.delete("/ltx-playlists/{list_id}")
+async def delete_ltx_playlist(list_id: int):
+    from app.services import ltx_archive
+
+    if not await _asyncio.to_thread(ltx_archive.delete_playlist, list_id):
+        raise HTTPException(status_code=404, detail="片单不存在")
+    return {"ok": True}
+
+
+@router.get("/ltx-playlists/{list_id}/items")
+async def get_ltx_playlist_items(list_id: int):
+    from app.services import ltx_archive
+
+    try:
+        return await _asyncio.to_thread(ltx_archive.playlist_items, list_id)
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.post("/ltx-playlists/{list_id}/items")
+async def add_ltx_playlist_item(list_id: int, req: LtxPlaylistCode):
+    from app.services import ltx_archive
+
+    try:
+        return await _asyncio.to_thread(ltx_archive.add_playlist_item, list_id, req.code)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
+@router.delete("/ltx-playlists/{list_id}/items/{code}")
+async def remove_ltx_playlist_item(list_id: int, code: str):
+    from app.services import ltx_archive
+
+    return {"ok": await _asyncio.to_thread(ltx_archive.remove_playlist_item, list_id, code)}
+
+
 @router.get("/ltx-cover/{code}")
 async def get_ltx_cover(code: str):
     """返回本地已下载的封面图（按演员文件夹存放）；未下载 → 404。"""
@@ -3976,3 +4083,21 @@ async def get_ltx_avatar(name: str = Query(..., description="演员名")):
     return FileResponse(
         str(p), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"}
     )
+
+
+# ========== 重载 NFO（2026-12-01 补）==========
+# 前端 MovieDetail 的「重载 NFO」按钮对所有模块都调这个路由，
+# 此前只有 fc2 / uncensored / 通用 movies.py 有 ⇒ 这四个模块点了 404。
+
+@router.post("/movies/{movie_id}/reload-nfo")
+async def reload_jav_movie_nfo(movie_id: int):
+    """按库里现有元数据重写影片同目录下的 NFO。"""
+    from app.db.jav_models import JavMovie
+    from app.services.movie_nfo import regenerate_movie_nfo
+
+    db = get_jav_db()
+    session = await db.get_session()
+    try:
+        return await regenerate_movie_nfo(session, JavMovie, movie_id)
+    finally:
+        await session.close()

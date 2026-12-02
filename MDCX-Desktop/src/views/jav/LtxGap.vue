@@ -22,6 +22,7 @@
           type="danger" size="small" effect="dark" class="cred-tag"
           @click="openCredential"
         >{{ credExpired ? '凭证已过期' : '凭证即将过期' }} · 点此更新</el-tag>
+        <el-button plain @click="router.push('/jav/ltx-playlists')">片单</el-button>
         <el-button :type="credNeedsRenew ? 'warning' : 'default'" plain @click="openCredential">
           凭证设置
         </el-button>
@@ -83,7 +84,7 @@
         <div class="scroll" v-loading="loadingActor">
           <div v-if="sortedItems.length" class="grid">
             <div v-for="it in sortedItems" :key="it.code" class="card">
-              <div class="cover">
+              <div class="cover cover-click" title="点击查看预览 / 字幕 / 下载资源" @click="openDetail(it)">
                 <img
                   v-if="it.cover || it.jav_id"
                   :src="it.cover || `${apiBase}/jav/movies/${it.jav_id}/cover/file`"
@@ -95,12 +96,38 @@
                 <span class="badge-code" title="点击复制番号" @click="copyText(it.code)">{{ it.code }}</span>
                 <span v-if="it.score" class="badge-score">★ {{ Number(it.score).toFixed(1) }}</span>
                 <span class="badge-state" :class="it.owned ? 'own' : 'miss'">{{ it.owned ? '已拥有' : '缺失' }}</span>
+                <!-- 2026-12-02 站点改版：每部有 2~5 个资源版本，点徽标展开逐个复制。
+                     这是新增的可选入口，原「复制链接」（主链接）按钮保持不变。 -->
+                <el-popover
+                  v-if="(it.resources || []).length > 1"
+                  placement="top" :width="380" trigger="click"
+                  popper-class="ltx-res-popper"
+                >
+                  <template #reference>
+                    <span class="badge-res" :title="'共 ' + it.resources.length + ' 个资源，点击查看'">
+                      {{ it.resources.length }} 资源
+                    </span>
+                  </template>
+                  <div class="res-title">{{ it.code }} · 共 {{ it.resources.length }} 个资源</div>
+                  <div v-for="(r, idx) in it.resources" :key="idx" class="res-row">
+                    <span class="res-type" :class="r.type">{{ r.type || 'link' }}</span>
+                    <span class="res-size">{{ fmtSize(r.size) }}</span>
+                    <span class="res-link" :title="r.link">{{ shortLink(r.link) }}</span>
+                    <el-button text size="small" type="primary" @click="copyText(r.link)">复制</el-button>
+                  </div>
+                </el-popover>
               </div>
               <div class="body">
-                <div class="title" :title="it.title">{{ it.title || it.code }}</div>
+                <div class="title" :title="it.title_ja ? it.title + '\n' + it.title_ja : it.title">
+                  {{ it.title || it.code }}
+                </div>
                 <div class="meta2">
                   <span v-if="it.date">{{ it.date }}</span>
                   <span v-if="it.maker" class="maker">{{ it.maker }}</span>
+                </div>
+                <div v-if="(it.genres || []).length" class="genre-line" :title="it.genres.join(' / ')">
+                  <span v-for="g in it.genres.slice(0, 3)" :key="g" class="genre-tag">{{ g }}</span>
+                  <span v-if="it.genres.length > 3" class="genre-more">+{{ it.genres.length - 3 }}</span>
                 </div>
                 <div class="acts">
                   <span class="kind" :class="kind(it)">{{ kindLabel(it) }}</span>
@@ -171,18 +198,125 @@
         <el-button type="primary" :loading="credSaving" @click="saveCredential">保存并验证</el-button>
       </template>
     </el-dialog>
+
+    <!-- 2026-12-02 详情弹窗：封面点进去，看预览精灵图 / 字幕 / 多资源下载 -->
+    <el-dialog
+      v-model="detailVisible" width="900px" top="3vh"
+      :title="detailItem ? detailItem.code + ' · ' + detailItem.title : '作品详情'"
+      class="ltx-detail"
+    >
+      <div v-if="detailItem" class="dt-head">
+        <img v-if="detailItem.cover" :src="detailItem.cover" class="dt-cover" referrerpolicy="no-referrer" />
+        <div class="dt-info">
+          <div class="dt-title">{{ detailItem.title }}</div>
+          <div v-if="detailItem.title_ja" class="dt-ja">原题：{{ detailItem.title_ja }}</div>
+          <div class="dt-meta">
+            <span v-if="detailItem.maker">{{ detailItem.maker }}</span>
+            <span v-if="detailItem.director">导演 {{ detailItem.director }}</span>
+            <span v-if="detailItem.date">{{ detailItem.date }}</span>
+            <span v-if="detailItem.score">★ {{ Number(detailItem.score).toFixed(1) }}</span>
+            <span v-if="detailItem.size">{{ fmtSize(detailItem.size) }}</span>
+          </div>
+          <div v-if="(detailItem.genres || []).length" class="dt-genres">
+            <span v-for="g in detailItem.genres" :key="g" class="genre-tag">{{ g }}</span>
+          </div>
+          <div class="dt-actions">
+            <el-button
+              v-if="detailItem.subtitle_url" type="success" plain size="small"
+              @click="downloadSubtitle(detailItem)"
+            >下载中文字幕</el-button>
+            <el-button v-if="detailItem.javdb_url" size="small" @click="openUrl(detailItem.javdb_url)">JavDB</el-button>
+            <el-button size="small" @click="addToPlaylist(detailItem.code)">加入片单</el-button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="detailItem && detailItem.shot" class="dt-section">
+        <div class="dt-sec-title">
+          预览截图 <span v-if="shotInfo" class="muted">（{{ shotInfo.tiles.length }} 帧，点击放大）</span>
+          <span v-else-if="!shotInfo" class="muted">（加载中/单图）</span>
+        </div>
+        <div v-if="shotInfo" class="shot-grid">
+          <div
+            v-for="t in shotInfo.tiles" :key="t.index" class="shot-frame"
+            :style="{ aspectRatio: t.ar }" @click="openLightbox(detailItem.shot)"
+          >
+            <img :src="detailItem.shot" :style="tileImageStyle(t)" referrerpolicy="no-referrer" loading="lazy" />
+            <span class="shot-idx">{{ t.index + 1 }}</span>
+          </div>
+        </div>
+        <div v-else class="shot-single">
+          <img :src="detailItem.shot" referrerpolicy="no-referrer" @click="lightboxUrl = detailItem.shot" />
+        </div>
+      </div>
+
+      <div v-if="detailItem && (detailItem.resources || []).length" class="dt-section">
+        <div class="dt-sec-title">下载资源（{{ detailItem.resources.length }}）</div>
+        <div v-for="(r, idx) in detailItem.resources" :key="idx" class="dt-res">
+          <span class="res-type" :class="r.type">{{ r.type === 'magnet' ? '磁力' : (r.type || 'link') }}</span>
+          <span class="res-size">{{ fmtSize(r.size) }}</span>
+          <span class="res-file" :title="r.link">{{ shortLink(r.link) }}</span>
+          <el-button text size="small" @click="copyText(r.link)">复制</el-button>
+          <el-button text size="small" type="primary" :loading="busyLink === r.link" @click="submit115(r, detailItem)">115 离线</el-button>
+          <el-button
+            v-if="r.type === 'magnet'" text size="small" :loading="busyLink === r.link"
+            @click="submitDownloader(r, detailItem)"
+          >下载器</el-button>
+        </div>
+      </div>
+      <template #footer><el-button @click="detailVisible = false">关闭</el-button></template>
+    </el-dialog>
+
+    <!-- 精灵图点击放大 -->
+    <el-dialog v-model="lightboxVisible" width="90%" top="2vh" :show-close="true">
+      <img v-if="lightboxUrl" :src="lightboxUrl" class="lightbox-img" referrerpolicy="no-referrer" />
+    </el-dialog>
+
+    <!-- 片单抽屉：入口在页头「片单」按钮，独立于现有操作 -->
+    <el-drawer v-model="playlistVisible" title="LTX 片单" size="540px">
+      <div class="pl-new">
+        <el-input v-model="newPlaylistName" placeholder="新片单名称" @keyup.enter="createPlaylist" />
+        <el-button type="primary" @click="createPlaylist">新建</el-button>
+      </div>
+      <div class="pl-list">
+        <div
+          v-for="p in playlists" :key="p.id" class="pl-item"
+          :class="{ active: currentPlaylist && currentPlaylist.id === p.id }"
+          @click="openPlaylist(p.id)"
+        >
+          <span class="pl-name">{{ p.name }}</span>
+          <span class="pl-count">{{ p.item_count }}</span>
+          <el-button text size="small" type="danger" @click.stop="removePlaylist(p.id)">删除</el-button>
+        </div>
+        <el-empty v-if="!playlists.length" description="还没有片单，先新建一个" :image-size="60" />
+      </div>
+      <div v-if="currentPlaylist" class="pl-items">
+        <div class="pl-sec">{{ currentPlaylist.name }} · {{ currentPlaylist.items.length }} 部</div>
+        <div v-for="it in currentPlaylist.items" :key="it.code" class="pl-row">
+          <img v-if="it.cover" :src="it.cover" class="pl-thumb" referrerpolicy="no-referrer" />
+          <span class="pl-code">{{ it.code }}</span>
+          <span class="pl-title" :title="it.title">{{ it.title }}</span>
+          <el-button text size="small" type="danger" @click="removeFromPlaylist(it.code)">移除</el-button>
+        </div>
+        <el-empty v-if="!currentPlaylist.items.length" description="片单为空，点影片详情可加入" :image-size="60" />
+      </div>
+    </el-drawer>
   </div>
 </template>
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
 import {
   getLtxLibrary, getLtxActor, refreshLtxSnapshot,
   getLtxCredential, saveLtxCredential,
+  getLtxPlaylists, createLtxPlaylist, deleteLtxPlaylist, getLtxPlaylistItems,
+  addLtxPlaylistItem, removeLtxPlaylistItem,
 } from '@/api/jav'
+import { addPan115OfflineTask, addDownloaderTask } from '@/api'
+import { loadShotTiles, tileImageStyle } from '@/utils/ltxShots'
 
 // 同源静态图片地址前缀（LTX 条目无自身封面时，回退到本地 JAV 库同番号封面）
 const apiBase = `${window.location.origin}/api/v1`
@@ -206,6 +340,20 @@ const syncStatus = ref(null)
 const actors = ref([])
 const current = ref('')
 const currentItems = ref([])
+
+// 2026-12-02 详情弹窗：封面点进去看预览精灵图 / 字幕 / 多资源下载
+const detailVisible = ref(false)
+const detailItem = ref(null)
+const shotInfo = ref(null)     // { tiles, cols, rows }
+const lightboxUrl = ref('')
+const lightboxVisible = ref(false)
+const busyLink = ref('')
+
+// 片单（本地）
+const playlistVisible = ref(false)
+const playlists = ref([])
+const currentPlaylist = ref(null)
+const newPlaylistName = ref('')
 
 // LTX 同步凭证（ltx_pass）自助管理
 const credInfo = ref(null)
@@ -243,6 +391,144 @@ function fmtTime(v) {
   // "2026-11-10T14:52:18" → "11-10 14:52"
   const m = String(v || '').match(/^\d{4}-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/)
   return m ? `${m[1]}-${m[2]} ${m[3]}:${m[4]}` : String(v || '')
+}
+
+// 2026-12-02 多资源展示：站点 resources 带 size(字节) 与长链接，摘要显示即可
+function fmtSize(b) {
+  const n = Number(b) || 0
+  if (!n) return ''
+  if (n >= 1073741824) return (n / 1073741824).toFixed(1) + 'G'
+  if (n >= 1048576) return Math.round(n / 1048576) + 'M'
+  return String(n)
+}
+
+function shortLink(link) {
+  const s = String(link || '')
+  return s.length > 42 ? s.slice(0, 22) + '…' + s.slice(-16) : s
+}
+
+// ---------------- 详情弹窗 / 字幕 / 下载 ----------------
+async function openDetail(it) {
+  detailItem.value = it
+  shotInfo.value = null
+  lightboxUrl.value = ''
+  detailVisible.value = true
+  if (it.shot) shotInfo.value = await loadShotTiles(it.shot)
+}
+
+function openUrl(url) {
+  if (url) window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+function openLightbox(url) {
+  lightboxUrl.value = url
+  lightboxVisible.value = true
+}
+
+function downloadSubtitle(it) {
+  if (!it.subtitle_url) return
+  // 站点字幕是 subtitlecat 直链，多为机翻；新窗口打开由浏览器下载
+  window.open(it.subtitle_url, '_blank', 'noopener,noreferrer')
+}
+
+async function submit115(res, it) {
+  busyLink.value = res.link
+  try {
+    await addPan115OfflineTask(res.link)
+    ElMessage.success(`已提交 115 离线下载：${it.code}`)
+  } catch (e) {
+    ElMessage.error('提交失败：' + ((e && e.response && e.response.data && e.response.data.detail) || e.message || e))
+  } finally {
+    busyLink.value = ''
+  }
+}
+
+async function submitDownloader(res, it) {
+  busyLink.value = res.link
+  try {
+    await addDownloaderTask({ url: res.link, name: `${it.code} ${res.type || ''}` })
+    ElMessage.success(`已添加到下载器：${it.code}`)
+  } catch (e) {
+    ElMessage.error('添加失败：' + ((e && e.response && e.response.data && e.response.data.detail) || e.message || e))
+  } finally {
+    busyLink.value = ''
+  }
+}
+
+// ---------------- 片单 ----------------
+async function loadPlaylists() {
+  try {
+    playlists.value = (await getLtxPlaylists()).lists || []
+  } catch (e) {
+    ElMessage.error('片单加载失败：' + (e.message || e))
+  }
+}
+
+async function openPlaylists() {
+  playlistVisible.value = true
+  await loadPlaylists()
+  if (playlists.value.length && !currentPlaylist.value) {
+    await openPlaylist(playlists.value[0].id)
+  }
+}
+
+async function openPlaylist(id) {
+  try {
+    currentPlaylist.value = await getLtxPlaylistItems(id)
+  } catch (e) {
+    ElMessage.error('片单详情加载失败：' + (e.message || e))
+  }
+}
+
+async function createPlaylist() {
+  const name = newPlaylistName.value.trim()
+  if (!name) return ElMessage.warning('请填写片单名称')
+  try {
+    const p = await createLtxPlaylist({ name })
+    newPlaylistName.value = ''
+    await loadPlaylists()
+    await openPlaylist(p.id)
+    ElMessage.success('片单已创建')
+  } catch (e) {
+    ElMessage.error('创建失败：' + (e.message || e))
+  }
+}
+
+async function removePlaylist(id) {
+  try {
+    await ElMessageBox.confirm('删除片单不会删除影片，确定继续？', '删除片单', { type: 'warning' })
+  } catch (_) { return }
+  try {
+    await deleteLtxPlaylist(id)
+    if (currentPlaylist.value && currentPlaylist.value.id === id) currentPlaylist.value = null
+    await loadPlaylists()
+    ElMessage.success('片单已删除')
+  } catch (e) {
+    ElMessage.error('删除失败：' + (e.message || e))
+  }
+}
+
+async function addToPlaylist(code) {
+  if (!currentPlaylist.value) return ElMessage.warning('请先选择左侧片单')
+  try {
+    await addLtxPlaylistItem(currentPlaylist.value.id, code)
+    await openPlaylist(currentPlaylist.value.id)
+    await loadPlaylists()
+    ElMessage.success(`已加入「${currentPlaylist.value.name}」`)
+  } catch (e) {
+    ElMessage.error('加入失败：' + (e.message || e))
+  }
+}
+
+async function removeFromPlaylist(code) {
+  if (!currentPlaylist.value) return
+  try {
+    await removeLtxPlaylistItem(currentPlaylist.value.id, code)
+    await openPlaylist(currentPlaylist.value.id)
+    await loadPlaylists()
+  } catch (e) {
+    ElMessage.error('移除失败：' + (e.message || e))
+  }
 }
 
 const credExpired = computed(() => !!(credInfo.value && credInfo.value.expired))
@@ -769,6 +1055,17 @@ onMounted(loadLibrary)
 .badge-state.miss {
   background: rgba(239, 68, 68, 0.94);
 }
+.badge-res {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  font-size: 10.5px;
+  background: rgba(79, 70, 229, 0.94);
+  color: #fff;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
 .body {
   padding: 8px 10px 9px;
 }
@@ -794,6 +1091,26 @@ onMounted(loadLibrary)
 .meta2 .maker {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.genre-line {
+  margin-top: 4px;
+  display: flex;
+  gap: 4px;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.genre-tag {
+  flex: none;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  color: var(--text-secondary, var(--el-text-color-regular));
+}
+.genre-more {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-placeholder);
 }
 .acts {
   display: flex;
@@ -885,5 +1202,114 @@ onMounted(loadLibrary)
 .cred-result.bad {
   color: var(--el-color-danger);
   background: var(--el-color-danger-light-9);
+}
+</style>
+
+<!-- 多资源弹层由 el-popover Teleport 到 body，scoped 样式不生效，单独放全局块。 -->
+<style>
+.ltx-res-popper .res-title {
+  font-weight: 600;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.ltx-res-popper .res-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  border-top: 1px solid var(--el-border-color-lighter);
+  font-size: 11px;
+}
+.ltx-res-popper .res-type {
+  flex: none;
+  min-width: 46px;
+  color: var(--el-color-primary);
+}
+.ltx-res-popper .res-size {
+  flex: none;
+  min-width: 42px;
+  color: var(--el-text-color-secondary);
+}
+.ltx-res-popper .res-link {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, monospace);
+  color: var(--el-text-color-regular);
+}
+
+/* 2026-12-02 详情 / 片单：el-dialog、el-drawer 均 Teleport 到 body，放全局块 */
+.cover-click { cursor: pointer; }
+.ltx-detail .dt-head { display: flex; gap: 16px; }
+.ltx-detail .dt-cover {
+  width: 150px; height: 210px; object-fit: cover; border-radius: 8px; flex: none;
+}
+.ltx-detail .dt-info { flex: 1; min-width: 0; }
+.ltx-detail .dt-title { font-size: 15px; font-weight: 600; line-height: 1.5; }
+.ltx-detail .dt-ja { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; }
+.ltx-detail .dt-meta {
+  display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px;
+  font-size: 12px; color: var(--el-text-color-regular);
+}
+.ltx-detail .dt-genres { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 10px; }
+.ltx-detail .dt-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.ltx-detail .dt-section { margin-top: 18px; }
+.ltx-detail .dt-sec-title {
+  font-size: 13px; font-weight: 600; padding-bottom: 8px;
+  border-bottom: 1px solid var(--el-border-color-lighter); margin-bottom: 10px;
+}
+.ltx-detail .shot-grid {
+  display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px;
+  max-height: 46vh; overflow-y: auto; padding: 2px;
+}
+.ltx-detail .shot-frame {
+  position: relative; overflow: hidden; background: #000;
+  border-radius: 4px; cursor: zoom-in;
+}
+.ltx-detail .shot-frame img {
+  position: absolute; left: 0; top: 0; max-width: none; display: block;
+}
+.ltx-detail .shot-idx {
+  position: absolute; right: 3px; bottom: 3px; font-size: 10px;
+  background: rgba(0, 0, 0, 0.65); color: #fff; padding: 0 4px; border-radius: 3px;
+}
+.ltx-detail .shot-single img {
+  max-width: 100%; max-height: 46vh; cursor: zoom-in; border-radius: 6px;
+}
+.ltx-detail .dt-res {
+  display: flex; align-items: center; gap: 8px; padding: 7px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter); font-size: 12px;
+}
+.ltx-detail .dt-res .res-type { flex: none; min-width: 40px; color: var(--el-color-primary); }
+.ltx-detail .dt-res .res-size { flex: none; min-width: 54px; color: var(--el-text-color-secondary); }
+.ltx-detail .dt-res .res-file {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono, monospace); color: var(--el-text-color-regular);
+}
+.lightbox-img { display: block; max-width: 100%; max-height: 88vh; margin: 0 auto; }
+.pl-new { display: flex; gap: 8px; margin-bottom: 14px; }
+.pl-list { max-height: 200px; overflow-y: auto; }
+.pl-item {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+  border-radius: 6px; cursor: pointer; border: 1px solid transparent;
+}
+.pl-item:hover { background: var(--el-fill-color-light); }
+.pl-item.active {
+  background: var(--el-color-primary-light-9); border-color: var(--el-color-primary-light-5);
+}
+.pl-name { flex: 1; font-size: 13px; }
+.pl-count { font-size: 11px; color: var(--el-text-color-secondary); }
+.pl-items { margin-top: 18px; border-top: 1px solid var(--el-border-color-lighter); padding-top: 12px; }
+.pl-sec { font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+.pl-row {
+  display: flex; align-items: center; gap: 8px; padding: 5px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter); font-size: 12px;
+}
+.pl-thumb { width: 30px; height: 42px; object-fit: cover; border-radius: 3px; flex: none; }
+.pl-code { flex: none; font-family: var(--font-mono, monospace); min-width: 74px; }
+.pl-title {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 </style>

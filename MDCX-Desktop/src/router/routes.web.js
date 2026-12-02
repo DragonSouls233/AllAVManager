@@ -635,6 +635,14 @@ export const routes = [
         meta: { title: 'JAV · LTX 补全' }
       },
       {
+        // 2026-12-02：LTX 片单独立页——快照站点公开片单（含封面离线），
+        // 从 LTX 补全页页头「片单」按钮进入。
+        path: 'jav/ltx-playlists',
+        name: 'JavLtxPlaylists',
+        component: () => import('@/views/jav/LtxPlaylists.vue'),
+        meta: { title: 'JAV · LTX 片单' }
+      },
+      {
         // 2026-10-26：新增 Peach 风浏览页（海报墙 + 悬停预览 + 点击即播），
         // 与 jav/movies 管理视图并存，只做「看」、不挂写操作。
         path: 'jav/browse',

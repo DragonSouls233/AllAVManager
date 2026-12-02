@@ -34,6 +34,69 @@ _downloading = False
 _CODE_RE = re.compile(r"[^A-Z0-9\-_.]")
 _NAME_RE = re.compile(r'[\\/:*?"<>|]')
 
+# 2026-12-02 站点改版新增列（(列名, SQLite 类型)），init_db 逐列 ALTER 兼容存量库。
+_NEW_ITEM_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("title_ja", "TEXT"),          # 日文原标题（title 列仍存中文，保持旧前端不变）
+    # 站点 shot 是「精灵图/雪碧图」：一张拼接长图，前端按固定常量切成 2 列 N 行预览帧
+    ("shot", "TEXT"),
+    ("resources_json", "TEXT"),    # 完整多资源数组：[{link,type,size,added_at},...]
+    ("genres_json", "TEXT"),       # 站点原始题材 ID：['c5=18',...]
+    ("genres_zh", "TEXT"),         # 由顶层映射翻译后的中文题材：['中出',...]
+    ("director", "TEXT"),
+    ("size_bytes", "INTEGER"),
+    ("added_at", "TEXT"),
+    ("javdb_url", "TEXT"),
+    ("score_raw", "REAL"),
+    ("votes", "INTEGER"),
+    ("comments", "INTEGER"),
+)
+
+
+def _as_int(v) -> int | None:
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_float(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _genre_zh(genres, genres_map: dict | None) -> list[str]:
+    """把站点题材 ID 列表翻成中文名（映射缺失时跳过，不猜）。
+
+    站点顶层 ``genres`` 形如 ``{ "c5=18": ["中出","Creampie","中出し"], ... }``；
+    item.genres 是 ID 字符串数组。兼容 dict/字符串两种入参。
+    """
+    if isinstance(genres, str):
+        try:
+            genres = json.loads(genres)
+        except Exception:  # noqa: BLE001
+            genres = []
+    if not isinstance(genres, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for g in genres:
+        key, zh = str(g or ""), ""
+        if isinstance(g, dict):
+            key = str(g.get("id") or g.get("code") or g.get("key") or "")
+            zh = str(g.get("zh") or g.get("name") or g.get("label") or "")
+        if not zh:
+            m = (genres_map or {}).get(key)
+            if isinstance(m, (list, tuple)) and m:
+                zh = str(m[0] or "")
+            elif isinstance(m, dict):
+                zh = str(m.get("zh") or m.get("name") or m.get("label") or "")
+        if zh and zh not in seen:
+            seen.add(zh)
+            out.append(zh)
+    return out
+
 
 def _safe_code(v: str) -> str:
     return _CODE_RE.sub("_", str(v or "").upper())
@@ -250,6 +313,11 @@ def init_db() -> None:
         # 2026-11-12：线上 LTX 站新增「中文SRT字幕下载」，/api/items 每条带 subtitle 直链。
         if "subtitle_url" not in cols:
             c.execute("ALTER TABLE ltx_items ADD COLUMN subtitle_url TEXT")
+        # 2026-12-02 站点改版新增字段：多资源、日文原标题、中文题材、导演/大小/评分细项。
+        # 全部用 ALTER 追加，存量库零迁移、零数据丢失。
+        for col, typ in _NEW_ITEM_COLUMNS:
+            if col not in cols:
+                c.execute("ALTER TABLE ltx_items ADD COLUMN %s %s" % (col, typ))
         c.execute("CREATE INDEX IF NOT EXISTS idx_ltx_code_norm ON ltx_items(code_norm)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_ltx_primary ON ltx_items(primary_actor)")
         c.execute(
@@ -261,12 +329,51 @@ def init_db() -> None:
             )
             """
         )
+        # 2026-12-02 片单（对齐站点「片单广场/我的片单」）：本地自建，
+        # 与线上账号无关，存的是本地 ltx_items.code 引用。
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ltx_lists(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                source TEXT DEFAULT 'local',
+                remote_id TEXT UNIQUE,
+                item_count INTEGER DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT
+            )
+            """
+        )
+        lc = [r[1] for r in c.execute("PRAGMA table_info(ltx_lists)").fetchall()]
+        for col, typ in (("source", "TEXT DEFAULT 'local'"),
+                         ("remote_id", "TEXT"), ("item_count", "INTEGER DEFAULT 0")):
+            if col not in lc:
+                c.execute("ALTER TABLE ltx_lists ADD COLUMN %s %s" % (col, typ))
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ltx_lists_remote ON ltx_lists(remote_id)")
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ltx_list_items(
+                list_id INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                added_at TEXT,
+                PRIMARY KEY(list_id, code)
+            )
+            """
+        )
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ltx_list_items_code ON ltx_list_items(code)")
         c.commit()
     finally:
         c.close()
 
 
-def upsert_items(items: list[dict], remote_updated_at=None) -> int:
+def upsert_items(items: list[dict], remote_updated_at=None, genres_map: dict | None = None) -> int:
+    """按 code 增量写入线上片单。
+
+    2026-12-02：站点改版后新增多资源/日文原题/中文题材等字段。
+    ``title`` 列继续存中文（旧前端零改动），日文原题另存 ``title_ja``；
+    ``links_json`` 仍只存主链接（复制/播放链路不变），完整资源存 ``resources_json``。
+    """
     init_db()
     now = datetime.datetime.now().isoformat(timespec="seconds")
     c = _conn()
@@ -279,23 +386,41 @@ def upsert_items(items: list[dict], remote_updated_at=None) -> int:
             norm = code.upper()
             actors = it.get("actors") or []
             primary = actors[0] if actors else "(未知演员)"
+            raw_genres = it.get("genres") or []
             c.execute(
-                """INSERT INTO ltx_items(code, code_norm, title, actors_json, primary_actor, cover_url,
-                        links_json, release_date, maker, score, remote_updated_at, fetched_at,
-                        subtitle_url)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """INSERT INTO ltx_items(code, code_norm, title, title_ja, shot, actors_json, primary_actor,
+                        cover_url, links_json, resources_json, genres_json, genres_zh, director,
+                        release_date, maker, score, score_raw, votes, comments, size_bytes,
+                        added_at, javdb_url, remote_updated_at, fetched_at, subtitle_url)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(code) DO UPDATE SET
                         code_norm=excluded.code_norm, title=excluded.title,
+                        title_ja=excluded.title_ja, shot=excluded.shot,
                         actors_json=excluded.actors_json, primary_actor=excluded.primary_actor,
                         cover_url=excluded.cover_url, links_json=excluded.links_json,
+                        resources_json=excluded.resources_json, genres_json=excluded.genres_json,
+                        genres_zh=excluded.genres_zh, director=excluded.director,
                         release_date=excluded.release_date, maker=excluded.maker, score=excluded.score,
+                        score_raw=excluded.score_raw, votes=excluded.votes, comments=excluded.comments,
+                        size_bytes=excluded.size_bytes, added_at=excluded.added_at,
+                        javdb_url=excluded.javdb_url,
                         remote_updated_at=excluded.remote_updated_at, fetched_at=excluded.fetched_at,
                         subtitle_url=excluded.subtitle_url""",
                 (
                     code, norm, it.get("title_zh") or it.get("title") or "",
+                    str(it.get("title") or ""),  # 站点 title = 日文原题
+                    str(it.get("shot") or "").strip(),  # 预览精灵图 URL
                     json.dumps(actors, ensure_ascii=False), primary,
                     it.get("cover") or "", json.dumps(it.get("links") or [], ensure_ascii=False),
-                    it.get("date"), it.get("maker"), it.get("score"), remote_updated_at, now,
+                    json.dumps(it.get("resources") or [], ensure_ascii=False),
+                    json.dumps(raw_genres, ensure_ascii=False),
+                    json.dumps(_genre_zh(raw_genres, genres_map), ensure_ascii=False),
+                    str(it.get("director") or ""),
+                    it.get("date"), it.get("maker"), it.get("score"),
+                    _as_float(it.get("rawScore")), _as_int(it.get("votes")),
+                    _as_int(it.get("comments")), _as_int(it.get("size")),
+                    str(it.get("added_at") or ""), str(it.get("url") or ""),
+                    remote_updated_at, now,
                     str(it.get("subtitle") or "").strip(),
                 ),
             )
@@ -688,7 +813,9 @@ def actor_items(actor: str) -> dict:
     c = _conn()
     try:
         rows = c.execute(
-            "SELECT code, code_norm, title, cover_url, cover_file, links_json, release_date, maker, score "
+            "SELECT code, code_norm, title, title_ja, shot, cover_url, cover_file, links_json, "
+            "resources_json, genres_zh, director, size_bytes, javdb_url, comments, "
+            "release_date, maker, score, subtitle_url "
             "FROM ltx_items WHERE primary_actor=? ORDER BY release_date DESC",
             (actor,),
         ).fetchall()
@@ -696,19 +823,37 @@ def actor_items(actor: str) -> dict:
         c.close()
     items = []
     norms = set()
-    for code, norm, title, cover_url, cover_file, lj, rdate, maker, score in rows:
+    for (code, norm, title, title_ja, shot, cover_url, cover_file, lj, rj, gj,
+         director, size_bytes, javdb_url, comments, rdate, maker, score, subtitle_url) in rows:
         norm = norm or str(code).upper()
         norms.add(norm)
         try:
             links = json.loads(lj or "[]")
-        except Exception:
+        except Exception:  # noqa: BLE001
             links = []
+        try:
+            resources = json.loads(rj or "[]")
+        except Exception:  # noqa: BLE001
+            resources = []
+        try:
+            genres_zh = json.loads(gj or "[]")
+        except Exception:  # noqa: BLE001
+            genres_zh = []
         items.append(
             {
                 "code": code,
                 "title": title or "",
+                "title_ja": title_ja or "",
+                "shot": shot or "",
                 "cover": _cover_view(norm, cover_file, cover_url),
                 "links": links,
+                "resources": resources,
+                "genres": genres_zh,
+                "director": director or "",
+                "size": size_bytes,
+                "javdb_url": javdb_url or "",
+                "subtitle_url": subtitle_url or "",
+                "comments": comments,
                 "owned": norm in local,
                 "date": rdate or "",
                 "maker": maker or "",
@@ -720,6 +865,255 @@ def actor_items(actor: str) -> dict:
     for it in items:
         it["jav_id"] = idmap.get(it.pop("_norm"))
     return {"actor": actor, "items": items}
+
+
+# ---------------- 片单（2026-12-02，对齐站点「我的片单」） ----------------
+def list_playlists(source: str | None = None) -> list[dict]:
+    """片单列表（带作品数）。source='remote' 为站点快照，'local' 为本地自建。"""
+    init_db()
+    c = _conn()
+    try:
+        sql = (
+            "SELECT l.id, l.name, l.description, l.created_at, l.updated_at, "
+            "MAX(COALESCE(l.item_count,0), COUNT(li.code)), COALESCE(l.source,'local'), l.remote_id "
+            "FROM ltx_lists l LEFT JOIN ltx_list_items li ON li.list_id = l.id "
+        )
+        if source:
+            sql += "WHERE COALESCE(l.source,'local')=? "
+            sql += "GROUP BY l.id ORDER BY l.updated_at DESC, l.id DESC"
+            rows = c.execute(sql, (source,)).fetchall()
+        else:
+            sql += "GROUP BY l.id ORDER BY l.updated_at DESC, l.id DESC"
+            rows = c.execute(sql).fetchall()
+    finally:
+        c.close()
+    return [
+        {"id": r[0], "name": r[1], "description": r[2] or "",
+         "created_at": r[3], "updated_at": r[4], "item_count": r[5],
+         "source": r[6], "remote_id": r[7] or ""}
+        for r in rows
+    ]
+
+
+def _remote_list_fields(d: dict) -> tuple[str, str, str, str]:
+    """容错解析站点片单字段（站点 API 未能实测，按多个候选键兼容）。"""
+    lid = str(d.get("id") or d.get("listId") or d.get("list_id") or d.get("slug") or "").strip()
+    name = str(d.get("name") or d.get("title") or d.get("listName") or "").strip()
+    desc = str(d.get("description") or d.get("desc") or "").strip()
+    created = str(d.get("createdAt") or d.get("created_at") or d.get("created") or d.get("date") or "")
+    return lid, name, desc, created
+
+
+def _remote_codes(d: dict) -> list[str]:
+    arr = d.get("items")
+    if arr is None:
+        arr = d.get("codes") or d.get("list") or d.get("movieCodes") or []
+    out: list[str] = []
+    for it in arr or []:
+        code = ""
+        if isinstance(it, str):
+            code = it
+        elif isinstance(it, dict):
+            code = it.get("code") or it.get("number") or it.get("code_norm") or it.get("dvd_id") or ""
+        code = str(code or "").strip().upper()
+        if code:
+            out.append(code)
+    return out
+
+
+def upsert_remote_lists(remote: list[dict]) -> dict:
+    """把站点快照的公开片单落库（按 remote_id 幂等覆盖）。
+
+    封面不单独存：片单项 code 关联 ltx_items，复用既有封面离线机制
+    （后台下载器按演员目录把 cover_url 落成本地 jpg）。
+    """
+    init_db()
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    c = _conn()
+    nl = ni = skipped = 0
+    try:
+        for d in remote or []:
+            if not isinstance(d, dict):
+                skipped += 1
+                continue
+            lid, name, desc, created = _remote_list_fields(d)
+            if not lid or not name:
+                skipped += 1
+                continue
+            codes = _remote_codes(d)
+            # 数量以「实际落到本地的番号数」为准：站点声明的 count 可能大于详情
+            # 返回的 items（分页/限流），显示 97 却只能点开 2 个会误导用户。
+            cnt = len(codes)
+            if not cnt:
+                try:
+                    cnt = int(d.get("count") or d.get("itemCount") or d.get("codeCount") or 0)
+                except (TypeError, ValueError):
+                    cnt = 0
+            c.execute(
+                """INSERT INTO ltx_lists(name, description, source, remote_id, item_count,
+                        created_at, updated_at)
+                   VALUES(?,?,?,?,?,?,?)
+                   ON CONFLICT(remote_id) DO UPDATE SET
+                        name=excluded.name, description=excluded.description,
+                        item_count=excluded.item_count, updated_at=excluded.updated_at""",
+                (name, desc, "remote", lid, cnt, created, now),
+            )
+            row = c.execute("SELECT id FROM ltx_lists WHERE remote_id=?", (lid,)).fetchone()
+            if not row:
+                skipped += 1
+                continue
+            rid = row[0]
+            # 快照是权威：整组替换，避免站点删项后本地残留
+            c.execute("DELETE FROM ltx_list_items WHERE list_id=?", (rid,))
+            for code in codes:
+                c.execute(
+                    "INSERT OR IGNORE INTO ltx_list_items(list_id, code, added_at) VALUES(?,?,?)",
+                    (rid, code, now),
+                )
+                ni += 1
+            nl += 1
+        c.commit()
+    finally:
+        c.close()
+    return {"lists": nl, "items": ni, "skipped": skipped}
+
+
+def create_playlist(name: str, description: str = "") -> dict:
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("片单名称不能为空")
+    init_db()
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    c = _conn()
+    try:
+        cur = c.execute(
+            "INSERT INTO ltx_lists(name, description, created_at, updated_at) VALUES(?,?,?,?)",
+            (name, str(description or "").strip(), now, now),
+        )
+        c.commit()
+        return {"id": cur.lastrowid, "name": name, "description": description,
+                "created_at": now, "updated_at": now, "item_count": 0}
+    finally:
+        c.close()
+
+
+def update_playlist(list_id: int, name: str | None = None, description: str | None = None) -> dict:
+    init_db()
+    c = _conn()
+    try:
+        row = c.execute("SELECT name, description FROM ltx_lists WHERE id=?", (list_id,)).fetchone()
+        if not row:
+            raise KeyError("片单不存在")
+        new_name = str(name).strip() if name is not None else row[0]
+        if not new_name:
+            raise ValueError("片单名称不能为空")
+        new_desc = str(description).strip() if description is not None else (row[1] or "")
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        c.execute(
+            "UPDATE ltx_lists SET name=?, description=?, updated_at=? WHERE id=?",
+            (new_name, new_desc, now, list_id),
+        )
+        c.commit()
+        return {"id": list_id, "name": new_name, "description": new_desc, "updated_at": now}
+    finally:
+        c.close()
+
+
+def delete_playlist(list_id: int) -> bool:
+    init_db()
+    c = _conn()
+    try:
+        cur = c.execute("DELETE FROM ltx_lists WHERE id=?", (list_id,))
+        c.execute("DELETE FROM ltx_list_items WHERE list_id=?", (list_id,))
+        c.commit()
+        return cur.rowcount > 0
+    finally:
+        c.close()
+
+
+def playlist_items(list_id: int) -> dict:
+    """片单内作品（带本地库标题/封面/拥有状态），按加入时间倒序。"""
+    init_db()
+    local = local_jav_ltx_codes()
+    c = _conn()
+    try:
+        lst = c.execute("SELECT id, name FROM ltx_lists WHERE id=?", (list_id,)).fetchone()
+        if not lst:
+            raise KeyError("片单不存在")
+        rows = c.execute(
+            # 片单可能含站点未收录的番号（ltx_items 无对应行），必须回落到 li.code，
+            # 否则整行 code=None，前端 key/复制/下载全废。
+            "SELECT COALESCE(m.code, li.code), m.code_norm, COALESCE(m.title,''), "
+            "COALESCE(m.title_ja,''), m.cover_url, m.cover_file, "
+            "m.resources_json, COALESCE(m.subtitle_url,''), COALESCE(m.maker,''), m.score, li.added_at "
+            "FROM ltx_list_items li LEFT JOIN ltx_items m ON m.code = li.code "
+            "WHERE li.list_id=? ORDER BY li.added_at DESC, li.code",
+            (list_id,),
+        ).fetchall()
+    finally:
+        c.close()
+    items = []
+    for (code, norm, title, title_ja, cover_url, cover_file, rj, sub, maker, score, added_at) in rows:
+        norm = norm or str(code).upper()
+        try:
+            resources = json.loads(rj or "[]")
+        except Exception:  # noqa: BLE001
+            resources = []
+        items.append({
+            "code": code, "title": title or "", "title_ja": title_ja or "",
+            "cover": _cover_view(norm, cover_file, cover_url),
+            "resources": resources, "subtitle_url": sub or "",
+            "maker": maker or "", "score": score, "owned": norm in local,
+            "added_at": added_at or "",
+        })
+    return {"id": lst[0], "name": lst[1], "items": items}
+
+
+def add_playlist_item(list_id: int, code: str) -> bool:
+    code = str(code or "").strip()
+    if not code:
+        raise ValueError("番号不能为空")
+    init_db()
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    c = _conn()
+    try:
+        if not c.execute("SELECT 1 FROM ltx_lists WHERE id=?", (list_id,)).fetchone():
+            raise KeyError("片单不存在")
+        c.execute(
+            "INSERT OR IGNORE INTO ltx_list_items(list_id, code, added_at) VALUES(?,?,?)",
+            (list_id, code.upper(), now),
+        )
+        c.execute("UPDATE ltx_lists SET updated_at=? WHERE id=?", (now, list_id))
+        c.commit()
+        return True
+    finally:
+        c.close()
+
+
+def remove_playlist_item(list_id: int, code: str) -> bool:
+    init_db()
+    c = _conn()
+    try:
+        cur = c.execute(
+            "DELETE FROM ltx_list_items WHERE list_id=? AND code=?",
+            (list_id, str(code or "").upper()),
+        )
+        c.commit()
+        return cur.rowcount > 0
+    finally:
+        c.close()
+
+
+def playlists_of_code(code: str) -> list[int]:
+    init_db()
+    c = _conn()
+    try:
+        rows = c.execute(
+            "SELECT list_id FROM ltx_list_items WHERE code=?", (str(code or "").upper(),)
+        ).fetchall()
+    finally:
+        c.close()
+    return [r[0] for r in rows]
 
 
 def query_gap() -> dict:

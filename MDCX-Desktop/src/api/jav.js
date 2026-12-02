@@ -28,6 +28,16 @@ export async function getLtxActor(name) {
   return api.get('/jav/ltx-library/actor', { params: { name } })
 }
 
+// ---------------- LTX 片单（2026-12-02，本地片单） ----------------
+export const getLtxPlaylists = () => api.get('/jav/ltx-playlists')
+export const createLtxPlaylist = (data) => api.post('/jav/ltx-playlists', data)
+export const updateLtxPlaylist = (id, data) => api.put(`/jav/ltx-playlists/${id}`, data)
+export const deleteLtxPlaylist = (id) => api.delete(`/jav/ltx-playlists/${id}`)
+export const getLtxPlaylistItems = (id) => api.get(`/jav/ltx-playlists/${id}/items`)
+export const addLtxPlaylistItem = (id, code) => api.post(`/jav/ltx-playlists/${id}/items`, { code })
+export const removeLtxPlaylistItem = (id, code) =>
+  api.delete(`/jav/ltx-playlists/${id}/items/${encodeURIComponent(code)}`)
+
 /** 服务器端抓取线上 LTX 库并写入 ltx_archive（走内置代理，增量 upsert + 后台下载封面/头像）。
  *  实测服务端一次完整刷新约 40s（拉 2.5MB + upsert 近 3000 行 + 头像映射），
  *  默认 60s 太紧，一旦超时前端拿不到结果就不会刷新列表，页面会停留在旧数据。 */

@@ -310,7 +310,10 @@ class LtxClient:
             if pages >= MAX_PAGES:
                 logger.warning("[ltx] 分页达到上限 %d，停止（已取 %d / 共 %s）", MAX_PAGES, offset, total)
                 break
-        # 新站每条只有单个 link + linkType，本地 links_json 约定是 URL 字符串数组，做归一化
+        # 2026-12-02 站点改版：每条除主 link 外还带 resources（2~5 个版本，
+        # 含 link/type/size/added_at）、title_zh、genres、director、size 等。
+        # item 字典整体透传，上层 ltx_archive 按需落列；这里只做 links 兼容归一化，
+        # 保证旧链路（复制主链接/字幕标记）读到的仍是「主链接」而非全部资源。
         for it in items:
             if isinstance(it.get("links"), list):
                 continue
@@ -325,5 +328,38 @@ class LtxClient:
             "items": items,
             "updated_at": meta.get("updated_at"),
             "avatars": meta.get("avatars") or {},
+            # 站点顶层 223 个题材的中/英/日三语映射：{id: [zh, en, ja]}，
+            # 用于把 item.genres 的 ['c5=18',...] 翻成中文标签（本地 upsert 时用）。
+            "genres": meta.get("genres") or {},
             "total": total or len(items),
         }
+
+    def fetch_lists(self, max_lists: int = 20) -> list[dict]:
+        """复用当前加密会话拉公开片单广场（不额外握手）。
+
+        站点前端调用格式（逆向内联 JS）：
+          GET /api/lists?scope=public&offset=&limit=  → {items,total,hasMore}
+          GET /api/lists/{id}                        → 片单详情（含 items 数组）
+
+        2026-12-02 站点握手有 1 次/分钟限流 + WAF，故必须复用 fetch_catalog
+        已建立的会话；任一详情失败时保留摘要，不中断整批。
+        """
+        d = self._get_json("/api/lists", {"scope": "public", "offset": 0,
+                                          "limit": int(max_lists)})
+        summaries = d.get("items") or [] if isinstance(d, dict) else []
+        out: list[dict] = []
+        for s in summaries[:max_lists]:
+            if not isinstance(s, dict):
+                continue
+            merged = dict(s)
+            lid = s.get("id") or s.get("listId") or s.get("list_id")
+            if lid:
+                try:
+                    detail = self._get_json("/api/lists/" + str(lid))
+                    if isinstance(detail, dict):
+                        merged.update(detail)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("[ltx] 片单 %s 详情失败，保留摘要: %s: %s",
+                                   lid, type(e).__name__, str(e)[:120])
+            out.append(merged)
+        return out
