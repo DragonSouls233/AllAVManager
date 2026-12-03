@@ -238,10 +238,30 @@ def credential_info() -> dict:
 
 
 def save_credential(raw: str) -> dict:
-    """保存凭证（原子写，避免每日定时任务读到半截文件），返回 ``credential_info()``。"""
+    """保存凭证（原子写，避免每日定时任务读到半截文件），返回 ``credential_info()``。
+
+    会**剥掉会话级 cookie**（``SESSION_MANAGED_COOKIES``，如 ``ltx_crypto``）：
+    那类值由握手响应下发、且绑定单次会话，用户从浏览器复制过来存进去会造成
+    同名 cookie 并存 → ``/api/items`` 428（2026-12-03 实测踩过）。
+    """
+    from app.services.ltx_remote import SESSION_MANAGED_COOKIES
+
     v = _clean_cookie(raw)
     if not v:
         raise ValueError("Cookie 内容为空")
+    kept, dropped = [], []
+    for part in v.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name = part.split("=", 1)[0].strip()
+        if name in SESSION_MANAGED_COOKIES:
+            dropped.append(name)
+            continue
+        kept.append(part)
+    v = "; ".join(kept)
+    if dropped:
+        logger.info("[ltx] 已忽略会话级 cookie %s（由握手自动下发）", dropped)
     names = [p.split("=", 1)[0].strip() for p in v.split(";") if p.strip()]
     if "ltx_pass" not in names:
         if "=" not in v:
@@ -255,8 +275,11 @@ def save_credential(raw: str) -> dict:
     tmp = p.with_suffix(".tmp")
     tmp.write_text(v, encoding="utf-8")
     tmp.replace(p)
+    info = credential_info()
+    if dropped:
+        info["ignored_cookies"] = dropped
     logger.info("[ltx] 验证凭证已更新（页面自助保存，立即生效，无需重启）")
-    return credential_info()
+    return info
 
 
 def db_path() -> Path:

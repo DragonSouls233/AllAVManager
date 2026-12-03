@@ -603,6 +603,17 @@ class ScraperWorkflow:
                     if merge and key in ("file_path", "file_size", "output_dir"):
                         if getattr(_movie, key, None):
                             continue
+                    # 🔴 2026-12-03：javmenu 的 release_date 是站点自己的「上架/重发
+                    # 日期」，不是真实发售日。实测 507/1524（33%）与目录名日期偏差
+                    # >30 天，且是站点页面本身就写错（SSNI-546 页面明写 2026-08-17，
+                    # 真实 2019-08-19）。因此它只允许「填空」，绝不覆盖已有日期，
+                    # 否则会把 javbus/javdb 的正确值刷成本年。
+                    if (
+                        key == "release_date"
+                        and result.source == "javmenu"
+                        and getattr(_movie, "release_date", None)
+                    ):
+                        continue
                     setattr(_movie, key, value)
                 # 模块专属列：只有非 None 才写（None = 源站没说，不该清掉旧值）
                 for key, value in _module_cols.items():

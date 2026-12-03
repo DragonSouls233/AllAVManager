@@ -46,6 +46,11 @@ ITEMS_PATH = "/api/items"
 VERSION_TAG = "ltx-api-response-v1"
 PAGE_LIMIT = 100
 MAX_PAGES = 500
+# 🔴 会话级 cookie：必须由握手响应 ``Set-Cookie`` 下发（Path=/api），
+# **绝不能用外部复制来的值预置**。2026-12-03 实测：预置 ltx_crypto 后 jar 里同时存在
+# "/"（外部值）与 "/api"（握手新值）两个同名 cookie，服务端判定会话不符 →
+# /api/items 返回 428，而握手本身 200——极易被误判成「凭证过期」。
+SESSION_MANAGED_COOKIES = {"ltx_crypto"}
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -105,7 +110,11 @@ class LtxClient:
             pass
 
     def _seed_cookies(self) -> None:
-        """把 ``ltx_pass=...; ltx_c=...`` 串里的 cookie 种进 jar（域名绑定站点）。"""
+        """把 ``ltx_pass=...; ltx_u=...`` 串里的 cookie 种进 jar（域名绑定站点）。
+
+        ``SESSION_MANAGED_COOKIES`` 里的名字一律跳过：那些由握手响应下发，
+        预置会与 Path=/api 的新值并存、导致 428。
+        """
         for part in self.cookie.split(";"):
             part = part.strip()
             if not part or "=" not in part:
@@ -113,6 +122,9 @@ class LtxClient:
             name, val = part.split("=", 1)
             name = name.strip()
             if not name:
+                continue
+            if name in SESSION_MANAGED_COOKIES:
+                logger.info("[ltx] 忽略外部提供的会话级 cookie %s（由握手自动下发）", name)
                 continue
             self.sess.cookies.set(name, val.strip(), domain="ltxlib.dpdns.org", path="/")
 

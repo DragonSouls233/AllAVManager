@@ -161,14 +161,19 @@
       <div class="cred-help">
         <p>
           源站有人机验证，同步需带 <code>ltx_pass</code> 凭证（约 7 天有效，站点不会自动续期）。
-          取凭证时连同 <code>ltx_crypto</code>、<code>ltx_u</code> 一起带上最稳。
+          取凭证时连同 <code>ltx_u</code> 一起带上即可。
           到期后按下面步骤重新取一次，粘贴保存即可，<b>无需重启服务</b>：
         </p>
         <ol>
           <li>在浏览器打开 <b>https://ltxlib.dpdns.org/</b> 并通过验证，能看到影片列表；</li>
           <li>按 <b>F12</b> → <b>Network</b> → 刷新 → 点 <code>/api/items</code> 请求；</li>
-          <li>在 <b>Request Headers</b> 的 <code>Cookie:</code> 行里取 <code>ltx_pass</code>、<code>ltx_crypto</code>、<code>ltx_u</code> 三项。既可以把 <b>整行 Cookie 直接粘进第一个框</b>（自动识别全部三项），也可以把值分别填到对应框里。</li>
+          <li>在 <b>Request Headers</b> 的 <code>Cookie:</code> 行里取 <code>ltx_pass</code>、<code>ltx_u</code> 两项。既可以把 <b>整行 Cookie 直接粘进第一个框</b>（自动识别，其余项自动忽略），也可以把值分别填到对应框里。</li>
         </ol>
+        <p class="cred-warn">
+          ⚠️ <b>不要填 <code>ltx_crypto</code> 和 <code>cf_clearance</code></b>：
+          前者由服务端握手自动下发、绑定单次会话，填进来会与会话内的同名 cookie 冲突，
+          表现为「握手成功但拉数据 428」；后者经实测并非必需。
+        </p>
       </div>
       <div class="cred-fields">
         <div class="cred-field">
@@ -178,15 +183,6 @@
             placeholder="整行 Cookie 或只粘 ltx_pass 的值，例如 3be34e...（约 7 天有效）"
           >
             <template #prepend>ltx_pass=</template>
-          </el-input>
-        </div>
-        <div class="cred-field">
-          <label class="cred-field-label">ltx_crypto <span class="cred-opt">选填</span></label>
-          <el-input
-            v-model="credCryptoValue" clearable
-            placeholder="只粘贴 = 后面的值，例如 AbC123...（会话加密标记）"
-          >
-            <template #prepend>ltx_crypto=</template>
           </el-input>
         </div>
         <div class="cred-field">
@@ -369,8 +365,8 @@ const newPlaylistName = ref('')
 const credInfo = ref(null)
 const credDialog = ref(false)
 const credPassValue = ref('')    // ltx_pass（必填）
-const credCryptoValue = ref('')  // ltx_crypto（选填）
 const credUValue = ref('')       // ltx_u（选填）
+// 刻意不提供 ltx_crypto / cf_clearance 输入框：前者由握手下发（填了必 428），后者非必需
 const credSaving = ref(false)
 const credResult = ref(null)
 const credRefreshAfterSave = ref(true)
@@ -693,7 +689,6 @@ async function updateSnapshot() {
 async function openCredential() {
   credDialog.value = true
   credPassValue.value = ''
-  credCryptoValue.value = ''
   credUValue.value = ''
   credResult.value = null
   try {
@@ -725,13 +720,11 @@ async function saveCredential() {
     ElMessage.warning('请填写 ltx_pass 的值（或把整行 Cookie 粘进来）')
     return
   }
-  // 整行粘贴到第一个框时，ltx_crypto / ltx_u 也在那一行里 → 回退去第一个框里找
-  const crypto = pickCookie(credCryptoValue.value, 'ltx_crypto')
-    || pickCookie(credPassValue.value, 'ltx_crypto')
+  // 整行粘贴到第一个框时，ltx_u 也在那一行里 → 回退去第一个框里找
   const u = pickCookie(credUValue.value, 'ltx_u')
     || pickCookie(credPassValue.value, 'ltx_u')
+  // ltx_crypto / cf_clearance 一律不提交：前者由握手下发（带上会 428），后者非必需
   const parts = ['ltx_pass=' + pass]
-  if (crypto) parts.push('ltx_crypto=' + crypto)
   if (u) parts.push('ltx_u=' + u)
   const v = parts.join('; ')
   credSaving.value = true
@@ -1175,6 +1168,17 @@ onMounted(loadLibrary)
   background: var(--el-fill-color-light);
   padding: 1px 4px;
   border-radius: 3px;
+}
+.cred-warn {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning-dark-2);
+  line-height: 1.6;
+}
+.cred-warn code {
+  background: rgba(0, 0, 0, 0.06);
 }
 .cred-fields {
   display: flex;
