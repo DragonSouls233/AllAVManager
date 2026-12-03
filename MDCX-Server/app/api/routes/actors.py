@@ -30,7 +30,9 @@ from app.utils.actor_alias import (
     actor_movie_condition_for,
     actor_name_variants,
     count_actor_movies,
+    dedupe_movies_by_code,
     merged_from_names,
+    sort_actor_movies,
 )
 from app.utils.module_helper import get_module_model, get_module_session, MODULE_MODELS
 
@@ -605,14 +607,12 @@ async def get_actor(
         if not movie_count:
             movie_count = getattr(actor, "movie_count", None) or 0
 
-        recent_q = (
-            select(movie_cls)
-            .where(cond)
-            .order_by(movie_cls.release_date.desc().nulls_last(), movie_cls.id.desc())
-            .limit(10)
-        )
+        # 最近作品同样按「同番号只留一条」去重后再取 10 条
+        recent_q = select(movie_cls).where(cond)
         result = await sess.execute(recent_q)
-        recent_movies = result.scalars().all()
+        recent_movies = sort_actor_movies(
+            dedupe_movies_by_code(result.scalars().all())
+        )[:10]
 
         movie_resps = []
         for m in recent_movies:
@@ -694,7 +694,7 @@ async def get_actor_movies(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
     module: str = Query("jav", description="模块名：jav/fc2/uncensored/chinese/western/pornhub"),
-    starring_first: bool = Query(True, description="主演片（标题含演员名）优先"),
+    starring_first: bool = Query(False, description="可选：把主演片集中排前（默认关闭，按日期统一排序）"),
 ):
     """获取演员作品列表
 
@@ -704,6 +704,11 @@ async def get_actor_movies(
 
     🔴 此前本端点既不返回 is_starring 也不返回统计，前端 `v-else` 兜底
     把每部作品都渲染成「共演」——这是「为什么还是共演」的根因。
+
+    🔴 2026-12-03：默认排序改为按 release_date 统一倒序，主演/共演只靠
+    `is_starring` 徽标区分，不再把共演片整体挤到列表末尾。原因：共演片
+    常只占少数（如演员 188 共 67 部、共演仅 3 部），集中到最后导致按时间
+    找番号极难、容易漏看。需要分组视图时显式传 `?starring_first=true`。
     """
     actor_cls = get_module_model(module, "actor")
     movie_cls = get_module_model(module, "movie")
@@ -715,28 +720,21 @@ async def get_actor_movies(
         if not actor:
             raise HTTPException(status_code=404, detail="演员不存在")
 
-        # 优先用关联表，回退到 actor 文本字段 LIKE 查询
-        using_relation = True
+        # 优先用关联表，回退到 actor 文本字段 LIKE 查询（含 alias 全部变体）
         query = (
             select(movie_cls)
             .join(MovieActor, movie_cls.id == MovieActor.movie_id)
             .where(MovieActor.actor_id == actor_id)
         )
-        count_query = select(func.count()).select_from(query.subquery())
-        total = await sess.scalar(count_query)
-
-        if total == 0:
-            # 回退到 actor 文本字段 LIKE（含 alias 全部变体，使合并后的作品聚合在一起；
-            # folder_based_actors 仅 chinese 模块存在，helper 内部已做防御）
-            using_relation = False
+        result = await sess.execute(query)
+        all_movies = result.scalars().all()
+        if not all_movies:
             cond = actor_movie_condition_for(movie_cls, actor)
-            count_query = select(func.count(movie_cls.id)).where(cond)
-            total = await sess.scalar(count_query) or 0
-            query = select(movie_cls).where(cond)
+            if cond is not None:
+                result = await sess.execute(select(movie_cls).where(cond))
+                all_movies = result.scalars().all()
 
         # ---- 主演判定：标题（title/original_title）含演员任一名变体 ----
-        from app.utils.actor_alias import actor_name_variants
-
         variants = [v for v in actor_name_variants(actor) if v]
         title_cols = [movie_cls.title]
         if hasattr(movie_cls, "original_title"):
@@ -746,49 +744,24 @@ async def get_actor_movies(
         ]
         starring_cond = or_(*starring_clauses) if starring_clauses else None
 
-        if starring_cond is not None:
-            # 🔴 2026-10-20：统计必须**带 JOIN**。原先只把 query.whereclause
-            #    塞进 count() 而没带 FROM 的 join 条件 ⇒ SQLAlchemy 生成
-            #    `FROM movies, movie_actors` 笛卡尔积 ⇒ 42 部的演员算出
-            #    starring_total=1218（42×29），页面统计直接爆掉。
-            if using_relation:
-                starring_total = await sess.scalar(
-                    select(func.count(movie_cls.id))
-                    .select_from(movie_cls)
-                    .join(MovieActor, movie_cls.id == MovieActor.movie_id)
-                    .where(MovieActor.actor_id == actor_id, starring_cond)
-                ) or 0
-            else:
-                starring_total = await sess.scalar(
-                    select(func.count(movie_cls.id)).where(cond, starring_cond)
-                ) or 0
-        else:
-            starring_total = 0
-
         def _is_starring(m) -> bool:
             texts = [m.title or ""]
             if hasattr(m, "original_title") and m.original_title:
                 texts.append(m.original_title or "")
             return any(v and any(v in t for t in texts) for v in variants)
 
-        # 主演片排前，其余按日期倒序（与 jav_routes 一致）
-        if starring_first and starring_cond is not None:
-            from sqlalchemy import case
-
-            query = query.order_by(
-                case((starring_cond, 0), else_=1),
-                movie_cls.release_date.desc().nulls_last(),
-                movie_cls.id.desc(),
-            )
-        else:
-            query = query.order_by(
-                movie_cls.release_date.desc().nulls_last(), movie_cls.id.desc()
-            )
-
-        query = query.offset((page - 1) * page_size).limit(page_size)
-
-        result = await sess.execute(query)
-        movies = result.scalars().all()
+        # 🔴 2026-12-03：同番号多版本只留一条（LTX > -UC > -C > -U/无后缀），
+        #    去重后统一按日期混排；共演只靠 is_starring 徽标区分。
+        all_movies = dedupe_movies_by_code(all_movies)
+        all_movies = sort_actor_movies(
+            all_movies,
+            starring_first=starring_first and starring_cond is not None,
+            is_starring=_is_starring,
+        )
+        total = len(all_movies)
+        starring_total = sum(1 for m in all_movies if _is_starring(m))
+        offset = (page - 1) * page_size
+        movies = all_movies[offset:offset + page_size]
 
         movie_items = []
         for m in movies:
@@ -838,7 +811,8 @@ async def get_actor_timeline(
             .order_by(movie_cls.release_date.asc())
         )
         result = await sess.execute(query)
-        movies = result.scalars().all()
+        # 同番号多版本只算一次，避免时间线年份统计重复
+        movies = dedupe_movies_by_code(result.scalars().all())
 
         year_map = defaultdict(list)
         unknown_year_movies = []

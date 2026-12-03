@@ -504,17 +504,21 @@ async def get_actor_movies(
     actor_id: int,
     page: int = Query(1, ge=1),
     page_size: int = Query(24, ge=1, le=100),
-    starring_first: bool = Query(True, description="主演片（标题含演员名）优先"),
+    starring_first: bool = Query(False, description="可选：把主演片集中排前（默认关闭，按日期统一排序）"),
 ):
     """获取演员作品列表
 
     主演/共演区分（2026-08-19）：
     - 主演片：标题（title/original_title）含演员任一名变体（如「辻井みう」作品标题直接写她名字）
     - 共演片：仅 actor 字段含该演员（如 534/535 的大量固定搭档共演片，封面是其他演员，
-      页面看起来"全是各种其他演员"）——默认主演片排前，并返回 is_starring 标记与统计。
+      页面看起来"全是各种其他演员"）
+
+    🔴 2026-12-03：默认按日期统一倒序、共演只靠 is_starring 徽标区分，
+    不再整体挤到末尾（否则按时间找番号极难）。分组视图用 ?starring_first=true。
     """
     from app.db.jav_models import JavActor, JavMovie
-    from sqlalchemy import select, func, or_, case
+    from sqlalchemy import select, or_
+    from app.utils.actor_alias import dedupe_movies_by_code, sort_actor_movies
 
     db = get_jav_db()
     session = await db.get_session()
@@ -545,35 +549,25 @@ async def get_actor_movies(
                 starring_clauses.append(col.like(f"%{v}%"))
         starring_cond = or_(*starring_clauses) if starring_clauses else None
 
-        total = (await session.execute(select(func.count(JavMovie.id)).where(cond))).scalar() or 0
-        if starring_cond is not None:
-            starring_total = (await session.execute(
-                select(func.count(JavMovie.id)).where(cond, starring_cond)
-            )).scalar() or 0
-        else:
-            starring_total = 0
-
-        stmt = select(JavMovie).where(cond)
-        if starring_first and starring_cond is not None:
-            # 主演片排前，其余按日期倒序
-            stmt = stmt.order_by(
-                case((starring_cond, 0), else_=1),
-                JavMovie.release_date.desc().nulls_last(),
-                JavMovie.id.desc(),
-            )
-        else:
-            stmt = stmt.order_by(
-                JavMovie.release_date.desc().nulls_last(), JavMovie.id.desc()
-            )
-        stmt = stmt.offset(offset).limit(page_size)
-        rows = (await session.execute(stmt)).scalars().all()
-
         # 主演标记：标题含演员名（与 starring_cond 同规则）
         def _is_starring(m) -> bool:
             texts = [m.title or ""]
             if hasattr(m, "original_title") and m.original_title:
                 texts.append(m.original_title or "")
             return any(v and any(v in t for t in texts) for v in variants)
+
+        # 🔴 2026-12-03：同番号多版本只留一条（LTX > -UC > -C > -U/无后缀），
+        #    去重后统一按日期混排；共演只靠 is_starring 徽标区分。
+        all_rows = (await session.execute(select(JavMovie).where(cond))).scalars().all()
+        all_rows = dedupe_movies_by_code(all_rows)
+        all_rows = sort_actor_movies(
+            all_rows,
+            starring_first=starring_first and starring_cond is not None,
+            is_starring=_is_starring,
+        )
+        total = len(all_rows)
+        starring_total = sum(1 for m in all_rows if _is_starring(m))
+        rows = all_rows[offset:offset + page_size]
 
         items = []
         for m in rows:
@@ -630,10 +624,12 @@ async def get_actor_timeline(actor_id: int):
 
         # 查该演员全部作品（含无日期），用于 total 与完整年份分组
         # 条件含 alias 全部变体，保证合并后的作品一并计入时间线
-        from app.utils.actor_alias import actor_movie_condition_for
+        from app.utils.actor_alias import actor_movie_condition_for, dedupe_movies_by_code
         movies = (await session.execute(
             select(JavMovie).where(actor_movie_condition_for(JavMovie, actor))
         )).scalars().all()
+        # 同番号多版本只算一次（LTX > -UC > -C > -U/无后缀）
+        movies = dedupe_movies_by_code(movies)
 
         total = len(movies)
 

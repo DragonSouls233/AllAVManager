@@ -607,7 +607,7 @@ async def scrape_western_movie(movie_id: int):
                 actor_result = await session.execute(actor_stmt)
                 existing_actor = actor_result.scalar_one_or_none()
                 if not existing_actor:
-                    new_actor = WesternActor(name=ai.name, source="scraper", movie_count=1)
+                    new_actor = WesternActor(name=ai.name, source="folder", movie_count=1)
                     session.add(new_actor)
                     if getattr(ai, "avatar_url", None):
                         local_avatar = await ensure_actor_avatar_local(ai.name, ai.avatar_url)
@@ -775,7 +775,7 @@ async def scrape_all_pending_western(background_tasks: BackgroundTasks):
                             ex = await s.execute(select(WesternActor).where(WesternActor.name == ai.name))
                             a = ex.scalar_one_or_none()
                             if not a:
-                                new_a = WesternActor(name=ai.name, source="scraper", movie_count=1)
+                                new_a = WesternActor(name=ai.name, source="folder", movie_count=1)
                                 s.add(new_a)
                                 if getattr(ai, "avatar_url", None):
                                     local_avatar = await ensure_actor_avatar_local(ai.name, ai.avatar_url)

@@ -28,9 +28,9 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Optional
+from typing import Iterable, List, Optional, Sequence
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import select
 
 from app.utils.actor_name_utils import clean_alias_parens
 
@@ -144,6 +144,95 @@ def merged_from_names(actor) -> List[str]:
     return [a for a in split_alias(getattr(actor, "alias", None)) if a.strip().lower() != name]
 
 
+# ---- 演员页「同番号多版本」去重（2026-12-03） ----
+# 用户规则（优先级从高到低）：
+#   1. LTX（DB 的 is_hd_uncensored 标记 / 文件名 -LTX / -C-LTX）
+#   2. -UC
+#   3. -C
+#   4. -U 与无后缀同级
+# 🔴 LTX 影片入库时 code 保留基础番号（如 SNOS-459），版本在 file_path 里，
+#    所以不能只按 code 字符串判断 LTX，必须同时看 DB 标记和文件名。
+_VERSION_SUFFIX_RE = re.compile(r"-(?:C-)?LTX$|-UC$|-U$|-C$", re.I)
+_LTX_SUFFIX_RE = re.compile(r"-(?:C-)?LTX(?=$|[\s._\[])", re.I)
+_UC_SUFFIX_RE = re.compile(r"-UC(?=$|[\s._\[])", re.I)
+_C_SUFFIX_RE = re.compile(r"-C(?=$|[\s._\[])", re.I)
+
+
+def normalize_movie_code(code: Optional[str]) -> str:
+    """把版本后缀剥掉，得到用于去重的「基础番号」（大小写归一）"""
+    c = (code or "").strip().upper()
+    old = None
+    while old != c:
+        old = c
+        c = _VERSION_SUFFIX_RE.sub("", c)
+    return c
+
+
+def _movie_file_stem(movie) -> str:
+    """取 file_path 的文件名（去扩展名），避免把目录名里的 LTX/-C 误当版本标记"""
+    fp = str(getattr(movie, "file_path", "") or "")
+    if not fp:
+        return ""
+    name = re.split(r"[\\/]", fp)[-1]
+    return re.sub(r"\.[^.]+$", "", name).upper()
+
+
+def _movie_id_num(movie) -> int:
+    try:
+        return int(getattr(movie, "id", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def movie_version_priority(movie) -> int:
+    """数值越小越优先：0=LTX, 1=-UC, 2=-C, 3=-U/无后缀"""
+    code = str(getattr(movie, "code", "") or "").upper()
+    stem = _movie_file_stem(movie)
+    if (getattr(movie, "is_hd_uncensored", False)
+            or _LTX_SUFFIX_RE.search(code) or _LTX_SUFFIX_RE.search(stem)):
+        return 0
+    if _UC_SUFFIX_RE.search(code) or _UC_SUFFIX_RE.search(stem):
+        return 1
+    if _C_SUFFIX_RE.search(code) or _C_SUFFIX_RE.search(stem):
+        return 2
+    return 3
+
+
+def dedupe_movies_by_code(movies: Sequence) -> List:
+    """同一基础番号只保留一条，优先保留高优先级版本。
+
+    并列时按 release_date 倒序、id 倒序取最新。无 code 的行不互相合并。
+    """
+    best: dict = {}
+    ranks: dict = {}
+    for m in movies:
+        base = normalize_movie_code(getattr(m, "code", None))
+        key = base or f"__no_code_{getattr(m, 'id', None) or id(m)}"
+        rank = (
+            -movie_version_priority(m),  # 数值越小越优先；取负号让 tuple 比较时高优先级胜出
+            str(getattr(m, "release_date", "") or ""),
+            _movie_id_num(m),
+        )
+        if key not in ranks or rank > ranks[key]:
+            ranks[key] = rank
+            best[key] = m
+    return list(best.values())
+
+
+def sort_actor_movies(movies: Sequence, starring_first: bool = False,
+                      is_starring=None) -> List:
+    """演员作品统一排序：默认日期倒序；显式 starring_first 才分组。"""
+    ordered = sorted(
+        movies,
+        key=lambda m: (str(getattr(m, "release_date", "") or ""), _movie_id_num(m)),
+        reverse=True,
+    )
+    if starring_first and is_starring is not None:
+        # 稳定排序：组内仍保持日期倒序
+        ordered.sort(key=lambda m: 0 if is_starring(m) else 1)
+    return ordered
+
+
 def actor_movie_condition(movie_cls, variants: List[str], include_folder: bool = True):
     """构造「影片属于该演员（含所有别名）」的 SQLAlchemy 条件
 
@@ -178,7 +267,7 @@ def actor_movie_condition_for(movie_cls, actor, include_folder: bool = True):
 
 
 async def count_actor_movies(session, movie_cls, actor, include_folder: bool = True) -> int:
-    """实时统计该演员（含所有别名）的作品数
+    """实时统计该演员（含所有别名）的作品数（同番号多版本只算一次）
 
     actors.movie_count 列来自刮削/合并时写入，可能过时；
     详情页与合并后重算统一用本函数取真实值。
@@ -186,5 +275,5 @@ async def count_actor_movies(session, movie_cls, actor, include_folder: bool = T
     cond = actor_movie_condition_for(movie_cls, actor, include_folder=include_folder)
     if cond is None:
         return 0
-    total = await session.scalar(select(func.count(movie_cls.id)).where(cond))
-    return int(total or 0)
+    rows = (await session.execute(select(movie_cls).where(cond))).scalars().all()
+    return len(dedupe_movies_by_code(rows))

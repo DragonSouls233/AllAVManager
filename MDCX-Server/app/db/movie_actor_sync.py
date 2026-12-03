@@ -174,7 +174,7 @@ async def sync_movie_actors(
     movie_id: int,
     names: object,
     *,
-    source: str = "scraper",
+    source: str = "folder",
     recount: bool = True,
 ) -> int:
     """幂等同步某部影片的演员关联，返回成功关联的演员数。
@@ -184,7 +184,12 @@ async def sync_movie_actors(
         module: 模块名（jav / fc2 / uncensored / western / pornhub / chinese）
         movie_id: 目标影片在该模块 movies 表的主键
         names: 演员名，可以是列表，也可以是逗号分隔文本（见 :func:`split_actor_names`）
-        source: 新建演员记录时写入的 source 标记
+        source: 新建演员记录时写入的 source 标记。
+            🔴 2026-12-03：默认由 ``scraper`` 改为 ``folder``。演员库列表
+            ``api/routes/actors.py::list_actors`` 硬过滤 ``source != "scraper"``
+            （用于排除刮削占位演员），旧默认值导致补刮创建的演员全部搜不到——
+            实测 464 个 scraper 演员里 439 个有作品（森沢かな 237、深田えいみ 208…）。
+            这里创建的演员都有本地影片，属 ``folder`` 语义。
         recount: 是否重算受影响演员的 ``movie_count``（写操作较多时可关掉批量重算）
 
     失败不抛出：演员关联是辅助数据，绝不能因为它让整个补刮事务回滚。
