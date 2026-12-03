@@ -19,9 +19,12 @@
           <el-option :value="100" label="抓 100 位" />
           <el-option :value="200" label="抓 200 位" />
         </el-select>
-        <el-button type="primary" size="small" :loading="refreshing" @click="startRefresh">
-          抓取今日榜单
-        </el-button>
+        <el-button
+          type="primary" size="small"
+          :loading="refreshing || isRunning"
+          :disabled="isRunning"
+          @click="startRefresh"
+        >{{ isRunning ? '抓取中…' : '抓取今日榜单' }}</el-button>
         <el-button size="small" :loading="loading" @click="loadBoard">刷新视图</el-button>
       </div>
     </header>
@@ -82,6 +85,22 @@
           @click="copyMissing"
         >复制未入库名单</el-button>
       </div>
+    </div>
+
+    <!-- ── 抓取进度（200 人要跑近 20 分钟，没有这个会以为"点了没反应"）── -->
+    <div v-if="isRunning" class="hm-running">
+      <span class="run-label">
+        正在抓取 {{ progress.found || progress.requested || 0 }} 位：
+        <strong>{{ doneCount }}</strong> / {{ progress.found || progress.requested || 0 }}
+        <span v-if="progress.by_type && (progress.by_type.pornstar || progress.by_type.model)">
+          （职业 {{ progress.by_type.pornstar || 0 }} · 模特 {{ progress.by_type.model || 0 }}）
+        </span>
+        <span v-if="progress.failed" class="run-fail">失败 {{ progress.failed }}</span>
+      </span>
+      <el-progress
+        :percentage="runPercent" :stroke-width="8" :show-text="false"
+        style="flex: 1; min-width: 160px"
+      />
     </div>
 
     <!-- ── 今日之星 ── -->
@@ -379,6 +398,16 @@ let pollTimer = null
 const modeLabel = computed(() => MODES.find(m => m.key === mode.value)?.label || '')
 const lastRun = computed(() => status.value?.last_run || board.value?.meta?.last_run || null)
 
+// 抓取进度（后端每 10 个写一次 hotmap_meta["progress"]）
+const progress = computed(() => status.value?.progress || {})
+const isRunning = computed(() => !!progress.value?.running)
+const doneCount = computed(() => (progress.value.saved || 0) + (progress.value.failed || 0))
+const runPercent = computed(() => {
+  const total = progress.value.found || progress.value.requested || 0
+  if (!total) return 0
+  return Math.min(100, Math.round((doneCount.value / total) * 100))
+})
+
 // 本地库对照：已入库 / 仅收录 / 未入库
 const localSummary = computed(() => board.value?.meta?.local_summary || null)
 const missingCount = computed(() =>
@@ -523,7 +552,10 @@ async function startRefresh() {
     ElMessage.success(res?.message || '已开始抓取（后台进行）')
     startPolling()
   } catch (e) {
-    ElMessage.error('启动抓取失败')
+    // 409 = 已有任务在跑，把后端的具体进度透出来，别只说"失败"
+    const detail = e?.response?.data?.detail
+    ElMessage.error(detail || '启动抓取失败')
+    if (e?.response?.status === 409) startPolling()
   } finally {
     refreshing.value = false
   }
@@ -531,16 +563,22 @@ async function startRefresh() {
 
 function startPolling() {
   clearPolling()
-  const startedAt = lastRun.value?.started_at || null
+  const finishedAt = lastRun.value?.finished_at || null
   const begun = Date.now()
+  let sawRunning = false
   pollTimer = setInterval(async () => {
-    if (Date.now() - begun > 15 * 60 * 1000) { clearPolling(); return }
+    // 200 位实测要跑 ~19 分钟，窗口给到 60 分钟（之前 15 分钟会"跑完也不刷新"）
+    if (Date.now() - begun > 60 * 60 * 1000) { clearPolling(); return }
     await loadStatus()
+    if (isRunning.value) sawRunning = true
     const run = status.value?.last_run
-    // 出现一条新的、已完成的运行记录 → 立刻刷新榜单
-    if (run && run.finished_at && run.started_at !== startedAt) {
+    const done = sawRunning ? !isRunning.value : false
+    const newRun = run && run.finished_at && run.started_at !== finishedAt
+    if (done || newRun) {
       clearPolling()
-      ElMessage.success(`抓取完成：存 ${run.saved} 位，失败 ${run.failed}`)
+      if (run?.saved !== undefined) {
+        ElMessage.success(`抓取完成：存 ${run.saved} 位，失败 ${run.failed || 0}`)
+      }
       await loadBoard()
     }
   }, 5000)
@@ -635,6 +673,8 @@ onMounted(async () => {
   await nextTick()
   await loadStatus()
   await loadBoard()
+  // 进页面时如果上一轮还在跑，直接接上进度轮询（否则用户以为没反应）
+  if (isRunning.value) startPolling()
   // 反向视角入口：从演员库点过来时带 ?slug=xxx，直接打开这个人的走势抽屉
   const targetSlug = String(route.query.slug || '').trim()
   if (targetSlug) {
@@ -687,6 +727,15 @@ onBeforeUnmount(() => {
 
 /* 本地库对照 */
 .hm-local { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: 8px; }
+
+/* 抓取进度条 */
+.hm-running {
+  display: flex; align-items: center; gap: 12px; padding: 8px 12px;
+  border: 1px solid rgba(64,158,255,.35); border-radius: 10px;
+  background: rgba(64,158,255,.08); font-size: 12px; color: var(--text-secondary);
+}
+.run-label strong { color: var(--accent, #409eff); font-size: 13px; }
+.run-fail { color: #e6a23c; margin-left: 6px; }
 
 /* 已入库方片：白描边 + 右下角小标（右上角会和名字打架） */
 .hm-tile.owned { box-shadow: inset 0 0 0 2px rgba(255,255,255,.55); }

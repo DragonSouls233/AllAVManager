@@ -427,6 +427,19 @@ async def _meta_set(session, key: str, value: dict) -> None:
         session.add(HotmapMeta(key=key, value=text, updated_at=datetime.now()))
 
 
+async def _set_progress(data: dict) -> None:
+    """写抓取进度（独立短会话，避免和抓取主事务互相拖住）。"""
+    db = _db()
+    session = await db.get_session()
+    try:
+        await _meta_set(session, "progress", data)
+        await session.commit()
+    except Exception as e:
+        logger.debug("[hotmap] 写进度失败: %s", e)
+    finally:
+        await session.close()
+
+
 async def get_meta(key: str = "last_run") -> Optional[dict]:
     from sqlalchemy import select
     from app.db.pornhub_models import HotmapMeta
@@ -518,6 +531,16 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
             await _save_last_run(result)
             return result
 
+        # 进度写进 hotmap_meta["progress"]：200 人要跑近 20 分钟，
+        # 光靠"抓取完成后才更新 last_run"会让页面看起来一直没动静。
+        progress = {
+            "running": True, "gender": gender, "requested": limit,
+            "found": len(entries), "saved": 0, "failed": 0, "by_type": {},
+            "started_at": result["started_at"],
+            "updated_at": result["started_at"],
+        }
+        await _set_progress(progress)
+
         db = _db()
         session = await db.get_session()
         try:
@@ -544,6 +567,17 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
                     result["by_type"][ptype] = result["by_type"].get(ptype, 0) + 1
                 if result["saved"] and result["saved"] % 21 == 0:
                     await session.commit()
+                # 每 10 个更新一次进度（含失败数），前端据此显示 "已抓 X/Y"。
+                # ⚠️ 必须用**同一个 session** 写：抓取主事务里已经有未提交的写，
+                # 另开连接写 meta 会被 SQLite 的写锁挡住（之前进度一直停在 0 就是这个原因）。
+                if (result["saved"] + result["failed"]) % 10 == 0:
+                    progress.update({
+                        "saved": result["saved"], "failed": result["failed"],
+                        "by_type": dict(result["by_type"]),
+                        "updated_at": datetime.now().isoformat(timespec="seconds"),
+                    })
+                    await _meta_set(session, "progress", progress)
+                    await session.commit()
                 await asyncio.sleep(delay)
             await session.commit()
         except Exception as e:
@@ -556,6 +590,12 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
 
         result["finished_at"] = datetime.now().isoformat(timespec="seconds")
         result["elapsed_sec"] = int((datetime.now() - started).total_seconds())
+        progress.update({
+            "running": False, "saved": result["saved"], "failed": result["failed"],
+            "by_type": dict(result["by_type"]),
+            "updated_at": result["finished_at"],
+        })
+        await _set_progress(progress)
         await _save_last_run(result)
         logger.info(
             "[hotmap] 完成 gender=%s saved=%s failed=%s 用时 %ss",
@@ -717,6 +757,12 @@ async def get_status() -> dict:
         by_type = {}
         for d in dates:
             by_type[d["type"]] = by_type.get(d["type"], 0) + d["count"]
+
+        # 进度：进程重启会留下 running=true 的残留，用「抓取锁是否真的被占用」兜底
+        prog = await get_meta("progress") or {}
+        if prog.get("running") and not _refresh_lock.locked():
+            prog = {**prog, "running": False, "stale": True}
+
         return {
             "total_rows": int(total),
             "dates": dates[:60],
@@ -724,6 +770,7 @@ async def get_status() -> dict:
             "latest_date": dates[0]["date"] if dates else None,
             "by_type": by_type,
             "type_labels": TYPE_LABELS,
+            "progress": prog or None,
             "last_run": await get_meta("last_run"),
         }
     finally:

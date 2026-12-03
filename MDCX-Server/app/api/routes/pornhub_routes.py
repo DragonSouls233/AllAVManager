@@ -2616,11 +2616,21 @@ async def hotmap_refresh(
     `[hotmap] 完成 ...` 或 `GET /hotmap/status` 里的 last_run。
     """
     from app.services.pornhub_hotmap import GENDERS, PH_TYPES, refresh_hotmap
+    from app.services import pornhub_hotmap as _hm
 
     if gender not in GENDERS:
         raise HTTPException(status_code=400, detail=f"gender 必须是 {list(GENDERS)} 之一")
     if list_type not in (*PH_TYPES, "both"):
         raise HTTPException(status_code=400, detail=f"list_type 必须是 {list(PH_TYPES)} 或 both")
+    # 上一轮还在跑就直接 409：否则接口照样回「已开始」，用户看到的就是「点了没动静」
+    if _hm._refresh_lock.locked():
+        progress = await _hm.get_meta("progress") or {}
+        done = int(progress.get("saved") or 0) + int(progress.get("failed") or 0)
+        total = int(progress.get("found") or progress.get("requested") or 0)
+        raise HTTPException(
+            status_code=409,
+            detail=f"已有一轮抓取在进行（{done}/{total}），请等它跑完再点",
+        )
 
     async def _run():
         try:
