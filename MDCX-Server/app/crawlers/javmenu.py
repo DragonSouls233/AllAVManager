@@ -26,6 +26,11 @@ from app.utils.http_client import AsyncHttpClient
 logger = logging.getLogger(__name__)
 
 _DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+# 🔴 2026-12-03：javmenu 无真实封面时 og:image 会给站点 logo（实测
+# https://v5.javmenu.com/storage/6/logo_black.png），曾污染 24 部影片封面。
+_PLACEHOLDER_ARTWORK_RE = re.compile(
+    r"(?:^|/)(?:logo|no_?image|placeholder|default|blank|favicon)[^/]*$", re.I
+)
 
 
 def _parse_date(s: str) -> Optional[date]:
@@ -389,10 +394,12 @@ class JavmenuCrawler(BaseCrawler):
     def _get_cover_url(self, html: etree._Element) -> str:
         og_images = html.xpath('//meta[@property="og:image"]/@content')
         for img in og_images:
-            if img.strip():
-                return img.strip()
+            u = img.strip()
+            if u and not _PLACEHOLDER_ARTWORK_RE.search(u):
+                return u
         twitter_images = html.xpath('//meta[@name="twitter:image"]/@content')
         for img in twitter_images:
-            if img.strip():
-                return img.strip()
+            u = img.strip()
+            if u and not _PLACEHOLDER_ARTWORK_RE.search(u):
+                return u
         return ""

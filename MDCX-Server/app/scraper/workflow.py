@@ -16,6 +16,7 @@ from app.output.images import ImageProcessor, download_movie_images
 from app.output.nfo import NFOGenerator, generate_nfo
 from app.scraper.engine import ScraperEngine, get_scraper_engine
 from app.scraper.number import extract_number, infer_module
+from app.utils.media_helpers import is_placeholder_artwork_url
 
 # 模块名 → (models 模块路径, Movie 类名, Actor 类名, Base 类名)
 # 全仓唯一映射：`_get_module_models` 与 `_module_base_class` 共用，避免两处漂移。
@@ -466,16 +467,25 @@ class ScraperWorkflow:
             )
             movie = existing.scalar_one_or_none()
 
+            # 🔴 2026-12-03：站点 logo/占位图绝不能当封面落库。javmenu 曾在无封面
+            # 时把 og:image 的 logo_black.png 塞进来，覆盖 javdb/thejavdb 的正确图。
+            remote_cover = (
+                None if is_placeholder_artwork_url(result.cover_url) else result.cover_url
+            )
+            remote_poster = (
+                None if is_placeholder_artwork_url(result.poster_url) else result.poster_url
+            )
+
             # 构造共有的字段字典
             common_fields = dict(
                 title=result.title,
                 original_title=original_title,
-                cover_url=_local_cover or result.cover_url,
+                cover_url=_local_cover or remote_cover,
                 # 🔴 2026-10-05：多数源（含 pornhub_api）只给 cover_url 不给
                 # poster_url ⇒ 这一列**恒为 NULL**（实测 ph6a38b964c4bb0）。
                 # thumb_url 早就写了 `or result.cover_url` 兜底，poster_url 漏了。
-                poster_url=_local_cover or result.poster_url or result.cover_url,
-                thumb_url=_local_cover or result.poster_url or result.cover_url,
+                poster_url=_local_cover or remote_poster or remote_cover,
+                thumb_url=_local_cover or remote_poster or remote_cover,
                 sample_images=json.dumps(_local_samples or result.sample_images, ensure_ascii=False) if (_local_samples or result.sample_images) else None,
                 release_date=str(result.release_date) if result.release_date else None,
                 duration=result.duration,
@@ -599,6 +609,10 @@ class ScraperWorkflow:
                     if key in _protected:
                         continue  # 受保护字段：保留用户/复核的值
                     if value is None and key in _KEEP_IF_NONE:
+                        continue
+                    # 第二道防线：即使 result 是旁路构造的，也不让 logo/占位图
+                    # 覆盖已有正确封面；已有值是占位图时则允许被好图替换。
+                    if key in ("cover_url", "poster_url", "thumb_url") and is_placeholder_artwork_url(value):
                         continue
                     if merge and key in ("file_path", "file_size", "output_dir"):
                         if getattr(_movie, key, None):

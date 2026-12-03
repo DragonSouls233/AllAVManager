@@ -35,6 +35,36 @@ def _is_no_referer_host(url: str) -> bool:
     return any(host == h or host.endswith("." + h) for h in _NO_REFERER_HOSTS)
 
 
+def _default_referer_for(url: str) -> Optional[str]:
+    """按图片域名补同源 Referer（javbus pics 无 Referer 实测 403）。"""
+    try:
+        host = urlparse(url).netloc.lower()
+    except Exception:
+        return None
+    if host == "javbus.com" or host.endswith(".javbus.com"):
+        return "https://www.javbus.com/"
+    return None
+
+
+# 🔴 2026-12-03：javmenu 详情页没封面时 og:image 会返回站点 logo，
+# 旧逻辑照单全收，导致 24 部影片 cover_url/poster_url/thumb_url 被写成
+# https://v5.javmenu.com/storage/6/logo_black.png 并覆盖正确封面。
+_PLACEHOLDER_ARTWORK_RE = re.compile(
+    r"(?:^|/)(?:logo|no_?image|placeholder|default|blank|favicon)[^/]*$", re.I
+)
+
+
+def is_placeholder_artwork_url(url) -> bool:
+    """判断图片 URL 是否是站点 logo / 占位图，绝不能当作影片封面落库。"""
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return False
+    try:
+        path = urlparse(url).path
+    except Exception:
+        path = url
+    return bool(_PLACEHOLDER_ARTWORK_RE.search(path))
+
+
 def path_reachable(p: str, timeout: float = 1.0) -> bool:
     """带超时的路径可达性检查（Windows 未挂载网络盘/空光盘驱防护）。
 
@@ -654,6 +684,8 @@ async def download_image_to_local(
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         }
+        if referer is None:
+            referer = _default_referer_for(url)
         # 部分无码站封面 CDN（Kin8tengoku/aventertainments 等）带外站 Referer 反而返回 403，
         # 不带 Referer 才返回 200（参考 neoavdc imageDownloader.ts）。这些 host 跳过 Referer。
         if referer and not _is_no_referer_host(url):
@@ -858,9 +890,13 @@ def maybe_decrypt_javdb_image(data: bytes) -> bytes:
 
 # 左侧保留比例（与 cover_refill 保持一致）：裁剪后剩余宽度 = w * (1 - _POSTER_CROP_LEFT)
 _POSTER_CROP_LEFT: float = 0.5375
-# 竖版海报比例下限/上限（w/h）：落在区间内视为已是竖版，跳过裁剪
-_POSTER_MIN_RATIO: float = 1.20
-_POSTER_MAX_RATIO: float = 1.60
+# 🔴 2026-12-03 修正：原常量是「高/宽」口径（竖版 2:3 的 h/w≈1.5），
+# 但 crop_cover_to_portrait 用 w/h 比较，导致 1.2~1.6 的**横图**被当成竖版跳过
+# （MIKR-089 2184/1468=1.488 就是受害者）。这里换算成 w/h 口径的竖版区间。
+_POSTER_H_W_MIN: float = 1.20
+_POSTER_H_W_MAX: float = 1.60
+_POSTER_MIN_RATIO: float = 1.0 / _POSTER_H_W_MAX  # 0.625
+_POSTER_MAX_RATIO: float = 1.0 / _POSTER_H_W_MIN  # 0.833
 # 目标海报比例（2:3）
 _POSTER_TARGET_RATIO: float = 2.0 / 3.0
 
@@ -872,7 +908,7 @@ def crop_cover_to_portrait(path) -> bool:
     横向大图或奇怪比例，直接落盘会导致列表页封面显示整张横图（“没裁剪”）。
     此函数就地改写图片文件：
 
-    1. 已是竖版（1.20 <= w/h < 1.60）→ 不处理
+    1. 已是竖版（0.625 <= w/h <= 0.833，即 h/w 1.20~1.60）→ 不处理
     2. 横向大图 → 优先按人脸定位裁剪 2:3 竖版；未检测到人脸时
        保留右侧 2:3 区域（JAV 官方横图人物通常在右侧）
     3. 过窄竖条 → 中心裁剪到 2:3
@@ -893,14 +929,14 @@ def crop_cover_to_portrait(path) -> bool:
             if not w or not h:
                 return False
             ratio = w / h
-            if _POSTER_MIN_RATIO <= ratio < _POSTER_MAX_RATIO:
-                return False  # 已是竖版海报
+            if _POSTER_MIN_RATIO <= ratio <= _POSTER_MAX_RATIO:
+                return False  # 已是竖版海报（w/h 口径 0.625~0.833）
             img = im.convert("RGB")
 
         target_w = int(h * _POSTER_TARGET_RATIO)
 
-        # 优先：人脸定位裁剪（仅横向/超宽图尝试）
-        if ratio >= _POSTER_MAX_RATIO:
+        # 优先：人脸定位裁剪（横向/接近方形/超宽图）
+        if ratio > _POSTER_MAX_RATIO:
             try:
                 from app.utils.face_crop import get_face_cropper
                 faces = get_face_cropper().detect_faces(str(p))
@@ -914,9 +950,13 @@ def crop_cover_to_portrait(path) -> bool:
             except Exception:
                 pass
 
-            # 兜底：保留右侧（w * (1 - 0.5375) 比例区域），对齐 cover_refill 行为
+            # 兜底：保留右侧（w * (1 - 0.5375) 比例区域），对齐 cover_refill 行为。
+            # 🔴 2026-12-03：185x220 这类近方形图右裁只剩 86x220 窄条，
+            # 此时改为中心裁剪到目标宽度，保证接近 2:3。
             left = int(w * _POSTER_CROP_LEFT)
-            img.crop((left, 0, w, h)).save(p, "JPEG", quality=90)
+            if left + target_w > w:
+                left = (w - target_w) // 2
+            img.crop((left, 0, left + target_w, h)).save(p, "JPEG", quality=90)
             logger.info("封面左裁为竖版: %s", p)
             return True
 
