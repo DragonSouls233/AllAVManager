@@ -14,10 +14,12 @@
         </p>
       </div>
       <div class="hm-actions">
-        <el-select v-model="fetchLimit" size="small" style="width: 108px">
-          <el-option :value="50" label="抓 50 位" />
-          <el-option :value="100" label="抓 100 位" />
-          <el-option :value="200" label="抓 200 位" />
+        <el-select v-model="fetchLimit" size="small" style="width: 168px">
+          <el-option :value="50" label="抓 50 位（头部）" />
+          <el-option :value="100" label="抓 100 位（头部）" />
+          <el-option :value="200" label="抓 200 位（含上升）" />
+          <el-option :value="250" label="抓 250 位（填满上升）" />
+          <el-option :value="500" label="抓 500 位（三档全开）" />
         </el-select>
         <el-button
           type="primary" size="small"
@@ -87,7 +89,7 @@
       </div>
     </div>
 
-    <!-- ── 抓取进度（200 人要跑近 20 分钟，没有这个会以为"点了没反应"）── -->
+    <!-- ── 抓取进度（后端每 2 个/2 秒写一次；这里显示已抓、用时、预计剩余）── -->
     <div v-if="isRunning" class="hm-running">
       <span class="run-label">
         正在抓取 {{ progress.found || progress.requested || 0 }} 位：
@@ -96,11 +98,13 @@
           （职业 {{ progress.by_type.pornstar || 0 }} · 模特 {{ progress.by_type.model || 0 }}）
         </span>
         <span v-if="progress.failed" class="run-fail">失败 {{ progress.failed }}</span>
+        <span v-if="elapsedText" class="run-eta">{{ elapsedText }}</span>
       </span>
       <el-progress
         :percentage="runPercent" :stroke-width="8" :show-text="false"
         style="flex: 1; min-width: 160px"
       />
+      <span v-if="etaText" class="run-eta">{{ etaText }}</span>
     </div>
 
     <!-- ── 今日之星 ── -->
@@ -160,13 +164,22 @@
         <el-empty :description="emptyText" :image-size="90">
           <div class="hm-empty-actions">
             <el-button type="primary" size="small" @click="startRefresh">抓取今日榜单</el-button>
+            <!-- 这一档没数据，多半是抓取数量没覆盖到：直接给出补齐按钮 -->
+            <el-button
+              v-if="suggestLimit > fetchLimit" size="small" type="success" plain
+              @click="quickFetch(suggestLimit)"
+            >抓 {{ suggestLimit }} 位补齐「{{ modeLabel }}」</el-button>
             <el-button size="small" @click="pickFile">导入 hotmap.cam data.json</el-button>
           </div>
           <p class="hm-empty-tip">
             榜单需要<strong>至少两天</strong>的快照才能算增速：第一次抓取只建基线，
             隔天再抓一次才会出现涨幅。每天抓一次即可长期可用。<br>
-            「上升新星」对应榜单第 51-250 位，只抓 100 位时这一档会是空的 ——
-            把数量改成 <strong>200 或 250</strong> 才能覆盖到。
+            「上升新星」= 榜单第 <strong>51-250</strong> 位，「遗珠」= 第 <strong>251-500</strong> 位：
+            只抓 100 位时这两档一定是空的，要抓 <strong>250 / 500</strong> 位才会出现。
+            <template v-if="lastRun?.requested">
+              最近一次只抓了前 <strong>{{ lastRun.requested }}</strong> 位，
+              名次之外的演员库里根本没有，切档位也变不出来。
+            </template>
           </p>
         </el-empty>
       </div>
@@ -408,6 +421,21 @@ const runPercent = computed(() => {
   return Math.min(100, Math.round((doneCount.value / total) * 100))
 })
 
+/** "已用 3 分 12 秒" —— 进度久不动时，至少能看出任务还活着 */
+const _fmtSec = (s) => {
+  const n = Math.max(0, Math.round(Number(s) || 0))
+  if (n < 60) return `${n} 秒`
+  const m = Math.floor(n / 60)
+  const r = n % 60
+  return r ? `${m} 分 ${r} 秒` : `${m} 分`
+}
+const elapsedText = computed(() =>
+  progress.value.elapsed_sec ? `已用 ${_fmtSec(progress.value.elapsed_sec)}` : '',
+)
+const etaText = computed(() =>
+  progress.value.eta_sec > 0 ? `预计还剩 ${_fmtSec(progress.value.eta_sec)}` : '',
+)
+
 // 本地库对照：已入库 / 仅收录 / 未入库
 const localSummary = computed(() => board.value?.meta?.local_summary || null)
 const missingCount = computed(() =>
@@ -444,6 +472,18 @@ const emptyText = computed(() => {
   }
   return '暂无数据'
 })
+
+// 当前档位要抓多少位才能有数据：上升(51-250)→250，遗珠(251-500)→500，头部→50
+const suggestLimit = computed(() => {
+  if (mode.value === 'gems') return 500
+  if (mode.value === 'rising') return 250
+  return 50
+})
+
+async function quickFetch(n) {
+  fetchLimit.value = n
+  await startRefresh()
+}
 
 const spark = computed(() => {
   const pts = detail.value?.points || []
@@ -482,19 +522,10 @@ async function loadBoard() {
       performer_type: performerType.value,
     })
     board.value = res
-    // 当前档位没数据、别的档位有 → 自动切过去。
-    // 典型场景：只抓了榜单前 100 位，「上升新星(51-250)」是空的，但页面默认停在这一档，
-    // 用户看到一片空白会以为功能坏了。
-    const counts = res?.meta?.mode_counts || {}
-    if (!(res?.items || []).length) {
-      const alt = MODES.map(m => m.key).find(k => k !== mode.value && (counts[k] || 0) > 0)
-      if (alt) {
-        const from = modeLabel.value
-        mode.value = alt
-        ElMessage.info(`「${from}」当前没有数据，已自动切到「${MODES.find(m => m.key === alt)?.label}」`)
-        return loadBoard()
-      }
-    }
+    // 🔴 2026-12-11：不再「当前档没数据就自动切到头部」。
+    //    用户点「上升新星 / 遗珠」是想看这一档、并据此决定抓多少位；
+    //    自动跳走等于把他选中的档位抢掉，还看不到「去抓取」的入口。
+    //    现在留在所选档位，由空状态给出「抓 N 位补齐」按钮。
   } catch (e) {
     board.value = null
   } finally {
@@ -537,7 +568,7 @@ async function startRefresh() {
     await ElMessageBox.confirm(
       `将从 PornHub 官方榜单抓取前 ${fetchLimit.value} 位（${gender.value === 'male' ? '男' : '女'}，` +
       '职业演员与认证模特混排在同一页，会一起抓下来并按类型分开统计）。\n' +
-      '串行限速抓取，约需 ' + Math.max(1, Math.round(fetchLimit.value / 30)) + ' 分钟，可在后台运行。\n' +
+      '限速抓取（4 路并发），约需 ' + Math.max(1, Math.round(fetchLimit.value * 3 / 60)) + ' 分钟，可在后台运行。\n' +
       '同一天重复抓取只更新数据，不会重复建快照。',
       '抓取今日榜单',
       { confirmButtonText: '开始抓取', cancelButtonText: '取消', type: 'info' },
@@ -567,7 +598,7 @@ function startPolling() {
   const begun = Date.now()
   let sawRunning = false
   pollTimer = setInterval(async () => {
-    // 200 位实测要跑 ~19 分钟，窗口给到 60 分钟（之前 15 分钟会"跑完也不刷新"）
+    // 4 路并发后 200 位约 8 分钟；窗口给到 60 分钟，慢网络也不至于半路放弃
     if (Date.now() - begun > 60 * 60 * 1000) { clearPolling(); return }
     await loadStatus()
     if (isRunning.value) sawRunning = true

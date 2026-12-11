@@ -58,6 +58,10 @@ GENDERS = ("female", "male")
 # 抓取节奏：单页/单资料页之间的间隔（秒）。PornHub 对高频请求很敏感，
 # 1.2s 是实测「不触发 429 也能在 5 分钟内抓完 100 人」的折中值。
 DEFAULT_DELAY = 1.2
+# 资料页并发数（2026-12-11）。串行时单人 3~14s（PH 出网抖动），
+# 100 人要 12.8 分钟；4 路并发 + 每人仍限速 1.2s，200 位压到 ~8 分钟。
+# 上限 8：再高容易吃 429，反而更慢。
+DEFAULT_CONCURRENCY = 4
 
 # 榜单页里定位「热门演员」那一块，避免把导航栏里的推荐位混进来
 _LIST_BLOCK_RE = re.compile(
@@ -499,17 +503,26 @@ async def upsert_snapshot(session, *, snapshot_date: str, slug: str, name: str,
 
 async def refresh_hotmap(gender: str = "female", limit: int = 100,
                          delay: float = DEFAULT_DELAY,
-                         list_type: str = "both") -> dict:
-    """抓一轮榜单并落库。串行 + 限速；重复调用会被锁挡掉。
+                         list_type: str = "both",
+                         concurrency: int = DEFAULT_CONCURRENCY) -> dict:
+    """抓一轮榜单并落库。限速 + 小并发；重复调用会被锁挡掉。
 
     榜单页里职业(`/pornstar/`)与模特(`/model/`)混排，一次抓全；
     每种类型各自从第 1 名开始计数（rank 是「该类型内」的名次）。
     `list_type` 仅为兼容旧调用保留。
+
+    🔴 2026-12-11：串行改小并发。
+      实测单个资料页 3~14s（PH 出网抖动），串行 100 人跑了 767s（7.7s/人），
+      抓 200 位要 26 分钟 —— 页面上就是「进度条十几分钟不动、像卡死」。
+      现在默认 4 路并发（每任务各自 sleep `delay`），写库仍在主协程串行，
+      SQLite 单写者不受影响；实测 200 位可压到 ~8 分钟。
     """
     if gender not in GENDERS:
         raise ValueError(f"gender 必须是 {GENDERS} 之一")
     if _refresh_lock.locked():
         return {"status": "busy", "message": "已有一轮榜单抓取在进行"}
+
+    workers = max(1, min(8, int(concurrency or 1)))
 
     async with _refresh_lock:
         started = datetime.now()
@@ -518,6 +531,7 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
             "status": "ok", "gender": gender, "snapshot_date": snapshot_date,
             "list_type": "both", "requested": limit, "found": 0,
             "saved": 0, "failed": 0, "by_type": {},
+            "concurrency": workers,
             "errors": [], "started_at": started.isoformat(timespec="seconds"),
             "finished_at": None,
         }
@@ -531,11 +545,12 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
             await _save_last_run(result)
             return result
 
-        # 进度写进 hotmap_meta["progress"]：200 人要跑近 20 分钟，
+        # 进度写进 hotmap_meta["progress"]：200 人要跑好几分钟，
         # 光靠"抓取完成后才更新 last_run"会让页面看起来一直没动静。
         progress = {
             "running": True, "gender": gender, "requested": limit,
             "found": len(entries), "saved": 0, "failed": 0, "by_type": {},
+            "concurrency": workers, "elapsed_sec": 0, "eta_sec": None,
             "started_at": result["started_at"],
             "updated_at": result["started_at"],
         }
@@ -543,42 +558,79 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
 
         db = _db()
         session = await db.get_session()
+        sem = asyncio.Semaphore(workers)
+        type_counter = {"pornstar": 0, "model": 0}
+        jobs: list[asyncio.Task] = []
+        finished_all = False
+        last_write_at = 0.0
+        last_write_n = 0
+
+        async def _fetch_one(_slug: str, _ptype: str, _rank: int):
+            """单个人：等并发额度 → 限速 sleep → 抓资料页。异常不外抛。"""
+            async with sem:
+                await asyncio.sleep(delay)
+                try:
+                    prof = await fetch_profile(_slug, list_type=_ptype)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[hotmap] %s 抓取异常: %s", _slug, exc)
+                    prof = None
+                return _rank, _slug, _ptype, prof
+
         try:
-            type_counter = {"pornstar": 0, "model": 0}
             for slug, ptype in entries:
                 type_counter[ptype] = type_counter.get(ptype, 0) + 1
-                rank = type_counter[ptype]
-                prof = await fetch_profile(slug, list_type=ptype)
-                if not prof:
-                    result["failed"] += 1
-                    if len(result["errors"]) < 10:
-                        result["errors"].append(f"{slug}({ptype}): 资料页解析失败")
-                else:
-                    await upsert_snapshot(
-                        session,
-                        snapshot_date=snapshot_date, slug=slug,
-                        name=prof.get("name") or slug, gender=gender,
-                        rank=rank, total_views=prof.get("total_views") or 0,
-                        photo_url=prof.get("photo_url") or "",
-                        country=prof.get("country") or "",
-                        performer_type=ptype,
-                    )
-                    result["saved"] += 1
-                    result["by_type"][ptype] = result["by_type"].get(ptype, 0) + 1
-                if result["saved"] and result["saved"] % 21 == 0:
+                jobs.append(asyncio.create_task(
+                    _fetch_one(slug, ptype, type_counter[ptype])
+                ))
+
+            # asyncio.wait(FIRST_COMPLETED)：3.13+ 仍稳定，别用 as_completed（已弃用）
+            pending = set(jobs)
+            done_n = 0
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    rank, slug, ptype, prof = task.result()
+                    done_n += 1
+                    if not prof:
+                        result["failed"] += 1
+                        if len(result["errors"]) < 10:
+                            result["errors"].append(f"{slug}({ptype}): 资料页解析失败")
+                    else:
+                        await upsert_snapshot(
+                            session,
+                            snapshot_date=snapshot_date, slug=slug,
+                            name=prof.get("name") or slug, gender=gender,
+                            rank=rank, total_views=prof.get("total_views") or 0,
+                            photo_url=prof.get("photo_url") or "",
+                            country=prof.get("country") or "",
+                            performer_type=ptype,
+                        )
+                        result["saved"] += 1
+                        result["by_type"][ptype] = result["by_type"].get(ptype, 0) + 1
+
+                if done_n % 20 == 0:
                     await session.commit()
-                # 每 10 个更新一次进度（含失败数），前端据此显示 "已抓 X/Y"。
-                # ⚠️ 必须用**同一个 session** 写：抓取主事务里已经有未提交的写，
-                # 另开连接写 meta 会被 SQLite 的写锁挡住（之前进度一直停在 0 就是这个原因）。
-                if (result["saved"] + result["failed"]) % 10 == 0:
+
+                # 进度：每 2 个或每 2 秒写一次（原来每 10 个、约 70 秒才跳一格）。
+                # ⚠️ 必须用**同一个 session** 写：抓取主事务里已有未提交的写，
+                # 另开连接写 meta 会被 SQLite 写锁挡住（之前进度停在 0 就是这个原因）。
+                now = datetime.now()
+                elapsed = (now - started).total_seconds()
+                if done_n != last_write_n and (done_n - last_write_n >= 2 or elapsed - last_write_at >= 2):
+                    remain = max(0, len(entries) - done_n)
                     progress.update({
                         "saved": result["saved"], "failed": result["failed"],
                         "by_type": dict(result["by_type"]),
-                        "updated_at": datetime.now().isoformat(timespec="seconds"),
+                        "elapsed_sec": int(elapsed),
+                        "eta_sec": int(elapsed / done_n * remain) if done_n else None,
+                        "updated_at": now.isoformat(timespec="seconds"),
                     })
                     await _meta_set(session, "progress", progress)
                     await session.commit()
-                await asyncio.sleep(delay)
+                    last_write_at = elapsed
+                    last_write_n = done_n
             await session.commit()
         except Exception as e:
             await session.rollback()
@@ -586,20 +638,41 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
             result["status"] = "error"
             result["errors"].append(str(e))
         finally:
-            await session.close()
+            # 未跑完的任务（异常/取消）先收掉，别留着继续打 PH
+            for t in jobs:
+                if not t.done():
+                    t.cancel()
+            try:
+                await session.close()
+            except BaseException:  # noqa: BLE001
+                pass
+            if not finished_all:
+                # 兜底：异常/取消时也别让 progress 永远停在 running=True，
+                # 否则前端会一直显示「抓取中」、按钮永久禁用。
+                progress.update({
+                    "running": False, "saved": result["saved"],
+                    "failed": result["failed"], "by_type": dict(result["by_type"]),
+                    "updated_at": datetime.now().isoformat(timespec="seconds"),
+                })
+                try:
+                    await _set_progress(progress)
+                except BaseException:  # noqa: BLE001
+                    pass
 
+        finished_all = True
         result["finished_at"] = datetime.now().isoformat(timespec="seconds")
         result["elapsed_sec"] = int((datetime.now() - started).total_seconds())
         progress.update({
             "running": False, "saved": result["saved"], "failed": result["failed"],
-            "by_type": dict(result["by_type"]),
+            "by_type": dict(result["by_type"]), "eta_sec": 0,
+            "elapsed_sec": result["elapsed_sec"],
             "updated_at": result["finished_at"],
         })
         await _set_progress(progress)
         await _save_last_run(result)
         logger.info(
-            "[hotmap] 完成 gender=%s saved=%s failed=%s 用时 %ss",
-            gender, result["saved"], result["failed"], result["elapsed_sec"],
+            "[hotmap] 完成 gender=%s saved=%s failed=%s 并发=%s 用时 %ss",
+            gender, result["saved"], result["failed"], workers, result["elapsed_sec"],
         )
         return result
 

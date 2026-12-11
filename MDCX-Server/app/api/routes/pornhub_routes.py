@@ -2627,9 +2627,13 @@ async def hotmap_refresh(
         progress = await _hm.get_meta("progress") or {}
         done = int(progress.get("saved") or 0) + int(progress.get("failed") or 0)
         total = int(progress.get("found") or progress.get("requested") or 0)
+        eta = progress.get("eta_sec")
+        tail = ""
+        if isinstance(eta, int) and eta > 0:
+            tail = f"，约剩 {max(1, round(eta / 60))} 分钟"
         raise HTTPException(
             status_code=409,
-            detail=f"已有一轮抓取在进行（{done}/{total}），请等它跑完再点",
+            detail=f"已有一轮抓取在进行（{done}/{total}{tail}），请等它跑完再点",
         )
 
     async def _run():
@@ -2641,7 +2645,10 @@ async def hotmap_refresh(
     background_tasks.add_task(_run)
     return {
         "status": "started",
-        "message": f"已开始抓取 {gender} 榜单前 {limit} 位（职业+模特混排，后台进行，约 {max(1, limit // 30)} 分钟）",
+        "message": (
+            f"已开始抓取 {gender} 榜单前 {limit} 位（职业+模特混排，4 路并发，后台进行，"
+            f"约 {max(1, round(limit * 3 / 60))} 分钟）"
+        ),
     }
 
 
