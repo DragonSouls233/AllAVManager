@@ -220,6 +220,9 @@ MDCX-Desktop/dist/
 MDCX-Desktop/dist-electron/
 MDCX-Desktop/release/
 MDCX-Desktop/webdist/
+# Web 构建临时输出（static/ 清理超时后改为构建到独立目录再增量覆盖）
+MDCX-Desktop/dist_web_tmp/
+MDCX-Desktop/dist_web_new/
 MDCX-Desktop/node_modules/
 MDCX-Server/static/assets/
 

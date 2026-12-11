@@ -67,12 +67,31 @@
         <el-radio-button value="uncensored">无码</el-radio-button>
         <!-- 2026-10-22 后端新增：高清无码（-LTX / -C-LTX），画质高于普通 -U 破解版 -->
         <el-radio-button value="hd_uncensored" title="高清无码（文件名 -LTX / -C-LTX）">高清无码</el-radio-button>
-        <!-- 2026-11-11 新增：仅显示含外挂字幕（-LTX 等带 .srt/.ass/.vtt）的影片 -->
-        <el-radio-button value="subtitle" title="含外挂字幕（同目录 .srt/.ass/.vtt）">有字幕</el-radio-button>
+        <!-- 2026-11-11 新增：按字幕筛选。2026-12-05 改口径：
+             有字幕 = 外挂(.srt/.ass/.vtt) 或 内置(文件名 -C，落库 is_chinese) -->
+        <el-radio-button value="subtitle" title="有字幕（外挂 .srt 或 文件名带 -C 内置中字）">有字幕</el-radio-button>
+        <el-radio-button value="no_subtitle" title="无字幕（既没有外挂字幕，也不是 -C 中字版）">无字幕</el-radio-button>
         <el-radio-button value="solo">单人</el-radio-button>
         <el-radio-button value="complete">信息全</el-radio-button>
         <el-radio-button value="incomplete">信息不全</el-radio-button>
       </el-radio-group>
+    </div>
+
+    <!-- 2026-12-05：LTX 影片库（#/jav/ltx）路由带 hideTabs，整排 TAB 被隐藏，
+         这里单独给一组「字幕」开关，方便找出缺字幕的片子去补齐。 -->
+    <div class="info-tabs" v-if="hideTabs && forcedTab === 'hd_uncensored'">
+      <el-radio-group v-model="ltxSubtitle" @change="onLtxSubtitleChange">
+        <el-radio-button value="">全部</el-radio-button>
+        <el-radio-button value="has" title="外挂 .srt 或文件名带 -C 内置中字">有字幕</el-radio-button>
+        <el-radio-button value="none" title="既无外挂字幕，文件名也没有 -C">无字幕</el-radio-button>
+      </el-radio-group>
+      <el-tag v-if="ltxSubtitle === 'none'" type="danger" size="small" effect="plain" style="margin-left: 8px">
+        这批需要补字幕
+      </el-tag>
+      <!-- 补完字幕点一下即可把库里 has_subtitle 刷成最新（只查本地 .srt，不碰线上） -->
+      <el-button size="small" style="margin-left: 8px" :loading="rescanLoading" @click="rescanSubtitles">
+        重算字幕
+      </el-button>
     </div>
 
     <div class="movies-grid" v-loading="store.loading">
@@ -170,7 +189,7 @@ import { useRouter, useRoute } from 'vue-router'
 import { useJavStore } from '@/stores/jav'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getCoverSrc, getMovieVersionBadges, versionBadgeType } from '@/utils/media'
-import { forceScrapeJavMovie } from '@/api/jav'
+import { forceScrapeJavMovie, rescanLtxLocalSubtitles } from '@/api/jav'
 import { usePendingPoll } from '@/query'
 import SubtitleBatchDialog from '@/components/SubtitleBatchDialog.vue'
 
@@ -281,6 +300,31 @@ function resetFilters() {
   //              / complete=信息全 / incomplete=信息不全
 // 独立库（LTX）由 props.forcedTab 锁定初始值，配合 hideTabs 不可更改。
 const infoTab = ref(props.forcedTab || '')
+// LTX 影片库专用：字幕开关（TAB 被 hideTabs 隐藏，单独给一组）
+const ltxSubtitle = ref('')
+const rescanLoading = ref(false)
+
+function onLtxSubtitleChange() {
+  store.page = 1
+  loadMovies()
+}
+
+/** 按本地同目录字幕重算 has_subtitle（补完 .srt 后点，否则库里标记不会变） */
+async function rescanSubtitles() {
+  rescanLoading.value = true
+  try {
+    const res = await rescanLtxLocalSubtitles(3000)
+    const d = res || {}
+    ElMessage.success(
+      `已重算 ${d.scanned ?? 0} 部：新识别有字幕 ${d.set_1 ?? 0} 部，清掉误标 ${d.set_0 ?? 0} 部`
+    )
+    loadMovies()
+  } catch (e) {
+    ElMessage.error('重算失败: ' + (e.message || '未知错误'))
+  } finally {
+    rescanLoading.value = false
+  }
+}
 
 function onInfoTabChange() {
   store.page = 1
@@ -294,7 +338,12 @@ async function loadMovies() {
   else if (infoTab.value === 'no_chinese') params.no_chinese = 1
   else if (infoTab.value === 'uncensored') params.is_uncensored = 1
   else if (infoTab.value === 'hd_uncensored') params.is_hd_uncensored = 1
-  else if (infoTab.value === 'subtitle') params.has_subtitle = 1
+  else if (infoTab.value === 'subtitle') params.subtitle_state = 'has'
+  else if (infoTab.value === 'no_subtitle') params.subtitle_state = 'none'
+  // LTX 影片库（hideTabs）用独立开关
+  if (props.hideTabs && props.forcedTab === 'hd_uncensored' && ltxSubtitle.value) {
+    params.subtitle_state = ltxSubtitle.value
+  }
   else if (infoTab.value === 'solo') params.solo = 1
   else if (infoTab.value === 'complete' || infoTab.value === 'incomplete') params.info_state = infoTab.value
   await store.loadMovies(params)

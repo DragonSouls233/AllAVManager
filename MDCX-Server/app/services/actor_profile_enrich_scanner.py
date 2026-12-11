@@ -216,6 +216,13 @@ async def run_once(module: Optional[str] = None) -> dict:
 
             try:
                 candidates = await _list_missing_actors(session, ActorModel)
+                # 台账：跳过冷却期内的演员，否则每 24h 都会重复抓同一批（2026-12-04）
+                from app.services.actor_scrape_ledger import is_cooling, mark as ledger_mark
+
+                before = len(candidates)
+                candidates = [a for a in candidates if not is_cooling(mod, a.id)]
+                if before != len(candidates):
+                    logger.info(f"[{mod}] 自动补全：台账跳过冷却中 {before - len(candidates)} 人")
                 random.shuffle(candidates)
                 updated = 0
                 for actor in candidates:
@@ -223,6 +230,7 @@ async def run_once(module: Optional[str] = None) -> dict:
                         res = await enrich_actor(mod, actor, session)
                         if res["updated"]:
                             updated += 1
+                        ledger_mark(mod, actor.id, len(res.get("fields") or {}))
                     except Exception as e:
                         logger.debug(f"[{mod}] 演员 {getattr(actor, 'name', '?')} 补全失败: {e}")
                     await asyncio.sleep(REQUEST_DELAY)

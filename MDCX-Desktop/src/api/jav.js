@@ -18,6 +18,11 @@ export async function getLtxGap() {
   return api.get('/jav/ltx-gap')
 }
 
+/** 按本地同目录字幕文件重算 LTX 影片的 has_subtitle（补完字幕点一下即可）。 */
+export async function rescanLtxLocalSubtitles(limit = 3000) {
+  return api.post('/jav/ltx/subtitle-rescan', null, { params: { limit }, timeout: 600000 })
+}
+
 /** 完整镜像：演员列表（头像 + 线上数 / 本地有 / 缺失）。 */
 export async function getLtxLibrary() {
   return api.get('/jav/ltx-library')

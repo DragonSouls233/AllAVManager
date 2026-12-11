@@ -284,8 +284,30 @@ def get_publisher(html):
     return result[0] if result else ""
 
 def get_release(html):
-    result = html.xpath('//span[contains(text(), "日期") or contains(text(), "発売日")]/following-sibling::*//text()')
-    return result[0] if result else ""
+    """取「発売日」，不要站点的「更新日期」。
+
+    🔴 2026-12-07：原来取 `//span[contains(text(),"日期")]` 的第一个兄弟节点，
+      freejavbt 详情页里「更新日期」也含「日期」且常排在前面 ⇒ 老片被写成站点的
+      重新上架时间（实测 BF-597 深田えいみ 2020-01-07 被写成 2026-05-27）。
+      现在：跳过含「更新」的标签，优先 発売日/配信日，并从中抽标准日期。
+    """
+    nodes = html.xpath(
+        '//*[self::span or self::div or self::td or self::p]'
+        '[contains(text(), "発売日") or contains(text(), "配信日") or contains(text(), "日期")]'
+    )
+    for node in nodes:
+        label = "".join(node.xpath(".//text()"))
+        if "更新" in label or "update" in label.lower():
+            continue
+        text = " ".join(
+            t.strip() for t in node.xpath("./following-sibling::*//text()") if t.strip()
+        )
+        m = re.search(r"(\d{4})[-/年.](\d{1,2})[-/月.](\d{1,2})", text)
+        if m:
+            return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        if text:
+            return text[:20]
+    return ""
 
 def get_year(release):
     result = re.findall(r"\d{4}", release)

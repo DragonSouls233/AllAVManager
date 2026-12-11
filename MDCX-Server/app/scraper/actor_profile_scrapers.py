@@ -1,18 +1,29 @@
 """
 演员资料刮削器核心实现
 
-支持多个来源抓取演员资料：
-- DMM Actress: https://www.dmm.co.jp/idol/
-- JavWiki: https://javwiki.com/
-- AV Open: https://avopen.com/
-- AVWikiDB: https://avwikidb.com/
-- TheMovieDB: https://www.themoviedb.org/
-- Gfriends: GitHub 头像库
+当前**启用**的来源（2026-12-04 服务器实测后确定）：
+- AV联盟 av-league.com        ✅ 资料最全（三围/生日/出身/出道/社交/标签），第一来源
+- Wikidata                    ✅ 结构化数据（出生日期/出生地/图片/官网）
+- Wikipedia（ja→zh→en）        ✅ 简介/头像/生日，中文条目覆盖好
+- Gfriends                    ✅ 头像库，放最后
+
+已**注销**的来源（URL 实测不可用，类保留但不再进源序，将来源站恢复可加回）：
+- JavWiki   javwiki.com        ❌ 域名废弃，DNS 无解析（本地/服务器均 getaddrinfo failed）
+- DMM Actress dmm.co.jp/idol   ❌ /idol/-/list/=/keyword=X/ 对全部测试演员返回 404
+- AV Open   avopen.com         ❌ /search?q=X 恒返回同一 7KB 空壳页，0 个演员链接
+- AVWikiDB  avwikidb.com       ❌ 服务器出口被 TLS 指纹封禁（403），直连亦被重置
+
+用户会补充新的资料源 URL 到这里。
 """
 
 import asyncio
+import json
 import logging
+import os
+import random
 import re
+import time
+from pathlib import Path
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional
@@ -24,6 +35,47 @@ from parsel import Selector
 from app.utils.http_client import AsyncHttpClient
 
 logger = logging.getLogger(__name__)
+
+
+class _SourceBreaker:
+    """源级熔断：某源连续失败达阈值后，冷却期内直接跳过，不再逐人白试。
+
+    2026-12-04：avwikidb.com 对服务器出口 IP 全量 403（TLS 指纹被封），
+    每个演员仍要白试 4 次（3 次轮换指纹 + 1 次 httpx 降级）⇒ 批量 200 人
+    凭空多出约 800 个无效请求、日志刷屏。改为源级熔断，冷却 30 分钟后半开重试。
+    """
+
+    def __init__(self, threshold: int = 3, cooldown: float = 1800.0):
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self._fails: dict[str, int] = {}
+        self._open_until: dict[str, float] = {}
+
+    def should_skip(self, name: str) -> bool:
+        until = self._open_until.get(name)
+        if not until:
+            return False
+        if time.monotonic() >= until:
+            self._open_until.pop(name, None)
+            self._fails[name] = 0
+            return False
+        return True
+
+    def record_failure(self, name: str) -> None:
+        n = self._fails.get(name, 0) + 1
+        self._fails[name] = n
+        if n >= self.threshold:
+            self._open_until[name] = time.monotonic() + self.cooldown
+            logger.warning(
+                f"来源 {name} 连续失败 {n} 次，熔断 {int(self.cooldown)} 秒内跳过该源"
+            )
+
+    def record_success(self, name: str) -> None:
+        self._fails[name] = 0
+        self._open_until.pop(name, None)
+
+
+SOURCE_BREAKER = _SourceBreaker()
 
 
 # 星座计算表（月,日 -> 星座名）
@@ -577,6 +629,9 @@ class AVWikiDBSraper(BaseActorProfileScraper):
 
     async def search(self, name: str) -> Optional[str]:
         """搜索 AVWikiDB"""
+        # 2026-12-04：该站对服务器出口 IP 全量 403，连续失败即熔断，避免批量时逐人白试
+        if SOURCE_BREAKER.should_skip(self.name):
+            return None
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Accept-Language": "ja-JP,ja;q=0.9",
@@ -590,6 +645,7 @@ class AVWikiDBSraper(BaseActorProfileScraper):
                 html_text = await client.get_text(search_url, headers=headers)
                 if not html_text:
                     return None
+                SOURCE_BREAKER.record_success(self.name)
 
                 html = etree.fromstring(html_text, etree.HTMLParser())
 
@@ -606,6 +662,8 @@ class AVWikiDBSraper(BaseActorProfileScraper):
                     return href if href.startswith("http") else f"{self.base_url}{href}"
 
             except Exception as e:
+                if "403" in str(e):
+                    SOURCE_BREAKER.record_failure(self.name)
                 logger.debug(f"AVWikiDB 搜索失败 {name}: {e}")
 
         return None
@@ -902,6 +960,17 @@ class AvLeagueScraper(BaseActorProfileScraper):
     display_name = "AV联盟"
     base_url = "https://www.av-league.com"
 
+    # 限速：搜索接口短时间内高频请求会返回 429。
+    # 🔴 2026-12-04 实测：09:03 那轮批量在「约 34 个请求 / 90 秒」时就被
+    #    Cloudflare 封了（429，cf-ray），封禁持续 2 小时以上才恢复。
+    #    因此单次请求间隔放宽到 5 秒并加随机抖动（固定间隔也容易被识别）。
+    #    代价：200 人 × 2 请求 × 5s ≈ 35 分钟，但比封禁 2 小时划算得多。
+    _MIN_INTERVAL = 5.0        # 相邻请求最小间隔（秒）
+    _JITTER = (0.3, 1.2)       # 额外随机抖动，避免固定节奏
+    _RATE_LIMIT_BACKOFF = 60.0  # 命中 429 后暂停时长（秒）
+    _last_request_ts = 0.0
+    _backoff_until = 0.0
+
     # 资料表字段标签：日文原文 -> 中文含义（解析统一按中文语义处理，不使用日文原文）
     _TH_FIELD_MAP = {
         "3サイズ": "三围",
@@ -921,36 +990,116 @@ class AvLeagueScraper(BaseActorProfileScraper):
             "Accept-Language": "ja-JP,ja;q=0.9,en-US;q=0.8",
         }
 
+    async def _throttled_get(self, client, url: str) -> Optional[str]:
+        """带节流与 429 退避的 GET。
+
+        2026-12-04 实测：批量 200 人时前 17 个成功后 search.php 持续返回 429，
+        整轮停滞。这里做两件事：
+        1. 相邻请求间隔 ≥ _MIN_INTERVAL（2s）；
+        2. 命中 429 后进入 _RATE_LIMIT_BACKOFF（60s）冷却，冷却后重试一次。
+        """
+        now = time.monotonic()
+        if now < self._backoff_until:
+            await asyncio.sleep(self._backoff_until - now)
+        wait = self._last_request_ts + self._MIN_INTERVAL - time.monotonic()
+        wait += random.uniform(*self._JITTER)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            text = await client.get_text(url, headers=self._headers())
+            SOURCE_BREAKER.record_success(self.name)
+            return text
+        except Exception as e:
+            if "403" in str(e):
+                # 🔴 2026-12-04：403 = Cloudflare 直接封 IP（不是限速）。当天 200+ 请求后
+                #    直连/项目代理/日本节点全部 403，且短时间内不会恢复。
+                #    这里记一次失败并让熔断器长时间打开（1 小时），批量期间直接跳过该源，
+                #    避免每个演员都白打 3 次重试 + 降级 httpx（实测一轮 109 次 403）。
+                SOURCE_BREAKER.record_failure(self.name)
+                if SOURCE_BREAKER.should_skip(self.name):
+                    logger.warning("AV联盟 返回 403（IP 被封），本轮跳过该源")
+                    return None
+                raise
+            if "429" in str(e):
+                # 429 也计入熔断：限速期内逐个演员干等 60s 会把整批拖死，
+                # 连续 3 次就整源跳过 30 分钟（期间走其他源补字段）。
+                SOURCE_BREAKER.record_failure(self.name)
+                if SOURCE_BREAKER.should_skip(self.name):
+                    logger.warning(
+                        f"AV联盟 连续限速，熔断 {int(SOURCE_BREAKER.cooldown)} 秒内跳过该源"
+                    )
+                    return None
+                AvLeagueScraper._backoff_until = time.monotonic() + self._RATE_LIMIT_BACKOFF
+                logger.warning(
+                    f"AV联盟 触发限速(429)，暂停 {int(self._RATE_LIMIT_BACKOFF)}s 后重试: {url}"
+                )
+                await asyncio.sleep(self._RATE_LIMIT_BACKOFF)
+                return await client.get_text(url, headers=self._headers())
+            raise
+        finally:
+            AvLeagueScraper._last_request_ts = time.monotonic()
+
     async def search(self, name: str) -> Optional[str]:
         """站内搜索：/search/search.php?k={name}，返回匹配演员的详情页 URL"""
         encoded = quote(name)
         search_url = f"{self.base_url}/search/search.php?k={encoded}"
 
-        async with AsyncHttpClient(timeout=20) as client:
+        # 🔴 2026-12-04：AVリーグ /search/search.php 对内置 xray 出口（实测美国节点）
+        # 返回 403，直连反而 200。该站为日本公开站、无需代理，故这里显式直连
+        # （proxy=""），避免走 get_effective_proxy_url() 被代理出口封禁。
+        # 同时详情页标签已由 <div class="l-box"> 改为 <article class="l-box">，
+        # 旧 xpath 只匹配 div ⇒ boxes 恒空 ⇒ 搜索永远返回 None。改为通配 tag。
+        async with AsyncHttpClient(timeout=20, proxy="") as client:
             try:
-                html_text = await client.get_text(search_url, headers=self._headers())
+                html_text = await self._throttled_get(client, search_url)
                 if not html_text:
                     return None
 
                 html = etree.fromstring(html_text, etree.HTMLParser())
 
-                # 结果块: <div class="l-box"><div class="l-name"><a href="/actress/{id}.html">名字</a></div></div>
-                boxes = html.xpath('//div[contains(@class, "l-box")]')
+                # 结果块: <article class="l-box"><div class="l-name"><a href="/actress/{id}.html">名字</a></div></article>
+                # 🔴 2026-12-04：匹配规则收紧。原来用裸子串比较，
+                #    "Rio" 命中 "RION（りおん）"（另一个 105J 的女优）⇒ 会写错人。
+                #    现在：规范化后完全相等才算；日文名允许包含（容忍「三上 悠亜」空格、
+                #    后缀「（かな）」等），拉丁字母名要求完全相等。
+                def _norm(s: str) -> str:
+                    return re.sub(r"[\s　・,，、.。_\-—–~～!！?？:：;；'\"“”‘’()（）\[\]【】<>《》|/\\]+", "", s or "").lower()
+
+                q = _norm(name)
+                has_cjk = bool(re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", name or ""))
+
+                def _match(text: str) -> bool:
+                    t = _norm(text)
+                    if not t or not q:
+                        return False
+                    if t == q:
+                        return True
+                    # 日文名：允许页面名更完整（含别名/后缀），但仍要求查询名整体出现
+                    return has_cjk and q in t
+
+                boxes = html.xpath('//*[contains(@class, "l-box")]')
                 for box in boxes:
                     link = box.xpath('.//a[contains(@href, "/actress/")][1]')
                     if not link:
                         continue
                     href = link[0].get("href", "")
                     text = "".join(link[0].xpath(".//text()")).strip()
-                    if name.lower() in text.lower() or text.lower() in name.lower():
+                    if _match(text):
                         return href if href.startswith("http") else f"{self.base_url}{href}"
 
-                # 无精确匹配时取第一个结果
+                # 兜底：整页直接找 /actress/{id}.html 链接（l-box 结构再变也不失效）
+                for link in html.xpath('//a[contains(@href, "/actress/")]'):
+                    text = "".join(link.xpath(".//text()")).strip()
+                    if not text:
+                        continue
+                    if _match(text):
+                        href = link.get("href", "")
+                        return href if href.startswith("http") else f"{self.base_url}{href}"
+
+                # 🔴 删掉「无精确匹配取第一个结果」的兜底：
+                #    搜不到就该返回 None 让其他源补，取第一条等于随机抓一个人。
                 if boxes:
-                    href = boxes[0].xpath('.//a[contains(@href, "/actress/")][1]/@href')
-                    if href:
-                        h = href[0]
-                        return h if h.startswith("http") else f"{self.base_url}{h}"
+                    logger.info(f"AV联盟 无精确匹配，放弃（不做首条兜底）: {name}")
 
             except Exception as e:
                 logger.debug(f"AV联盟 搜索失败 {name}: {e}")
@@ -961,7 +1110,7 @@ class AvLeagueScraper(BaseActorProfileScraper):
         """抓取 AV联盟 演员详情页"""
         async with AsyncHttpClient(timeout=20) as client:
             try:
-                html_text = await client.get_text(url, headers=self._headers())
+                html_text = await self._throttled_get(client, url)
                 if not html_text:
                     return None
 
@@ -1054,8 +1203,275 @@ class AvLeagueScraper(BaseActorProfileScraper):
 
 
 # ==========================================
-# 统一刮削器
+# DMM 官方 Affiliate API（ActressSearch）
 # ==========================================
+
+class DMMApiActressScraper(BaseActorProfileScraper):
+    """FANZA/DMM 官方 Affiliate API v3 —— 演员资料（ActressSearch）。
+
+    🔴 为什么用 API 而不是抓页面（2026-12-04 实测）：
+      dmm.co.jp 已改成 Next.js 前端渲染 + JS 年龄确认，服务端 HTML 里
+      `三上`/`出演`/`actress` 出现 0 次，带 age_check_done=1 仍被 20 次
+      重定向打回年龄页。所以「换日本出口」解决不了，只能走官方 API。
+
+    返回字段：生日 / 身高 / 三围 / 罩杯 / 出身 / 头像 —— 正好补 AV联盟 的缺口。
+
+    凭据（二选一，都没有则本源静默跳过，不产生任何请求）：
+      1. 环境变量 DMM_API_ID / DMM_AFFILIATE_ID
+      2. data/config/dmm_api.json：{"api_id": "...", "affiliate_id": "..."}
+    申请地址：https://affiliate.dmm.com/ （免费）
+    """
+
+    name = "dmm_api_actress"
+    display_name = "DMM 官方 API"
+    base_url = "https://api.dmm.com/affiliate/v3"
+
+    _creds_cache: Optional[tuple[str, str]] = None
+
+    @classmethod
+    def load_credentials(cls) -> tuple[str, str]:
+        if cls._creds_cache is not None:
+            return cls._creds_cache
+        api_id = (os.environ.get("DMM_API_ID") or "").strip()
+        aff = (os.environ.get("DMM_AFFILIATE_ID") or "").strip()
+        if not (api_id and aff):
+            candidates = []
+            try:
+                from app.config.manager import get_config_manager
+                candidates.append(
+                    Path(get_config_manager().computed.data_dir) / "config" / "dmm_api.json"
+                )
+            except Exception:
+                pass
+            candidates.append(Path("data/config/dmm_api.json"))
+            for p in candidates:
+                try:
+                    if p.exists():
+                        d = json.loads(p.read_text(encoding="utf-8"))
+                        api_id = api_id or str(d.get("api_id") or "").strip()
+                        aff = aff or str(d.get("affiliate_id") or "").strip()
+                        if api_id and aff:
+                            break
+                except Exception as e:
+                    logger.debug(f"读取 DMM API 凭据失败 {p}: {e}")
+        cls._creds_cache = (api_id, aff)
+        return cls._creds_cache
+
+    async def search(self, name: str) -> Optional[str]:
+        # API 版在 get_profile 内一步完成（搜索即详情），这里不单独使用
+        return None
+
+    async def scrape_profile(self, url: str) -> Optional[ActorProfile]:
+        return None
+
+    async def get_profile(self, name: str, name_jp: Optional[str] = None) -> Optional[ActorProfile]:
+        api_id, aff = self.load_credentials()
+        if not (api_id and aff):
+            return None  # 未配置凭据：静默跳过
+
+        seen: set[str] = set()
+        for query in [q for q in (name_jp, name) if q]:
+            q = query.strip()
+            if not q or q in seen:
+                continue
+            seen.add(q)
+            url = (
+                f"{self.base_url}/ActressSearch?api_id={quote(api_id)}"
+                f"&affiliate_id={quote(aff)}&keyword={quote(q)}&hits=10&output=json"
+            )
+            try:
+                async with AsyncHttpClient(timeout=20) as client:
+                    data = await client.get_json(
+                        url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+                    )
+            except Exception as e:
+                logger.debug(f"DMM API 查询失败 {q}: {e}")
+                continue
+
+            result = (data or {}).get("result") or {}
+            items = result.get("actress") or []
+            if not items:
+                continue
+            hit = next(
+                (it for it in items if (it.get("name") or "").strip() == q), None
+            ) or items[0]
+
+            def _int(v):
+                try:
+                    n = int(str(v).strip())
+                    return n if 0 < n < 300 else None
+                except (TypeError, ValueError):
+                    return None
+
+            birthday = (hit.get("birthday") or "").strip()
+            name_val = (hit.get("name") or q).strip()
+            return ActorProfile(
+                name=name_val,
+                name_jp=name_val,
+                avatar_url=(hit.get("image") or "").strip() or None,
+                birth_date=birthday or None,
+                height=_int(hit.get("height")),
+                bust=_int(hit.get("bust")),
+                waist=_int(hit.get("waist")),
+                hip=_int(hit.get("hip")),
+                cup=(hit.get("cup") or "").strip() or None,
+                birthplace=(hit.get("prefectures") or "").strip() or None,
+                source="dmm_api",
+                source_url=(hit.get("listurl") or "").strip() or None,
+            )
+        return None
+
+
+# ==========================================
+# JavBus 演员页刮削器（2026-12-07 新增）
+# ==========================================
+
+class JavBusActressScraper(BaseActorProfileScraper):
+    """JavBus 演员页 —— AV联盟 被 403 时的三围备用源。
+
+    🔴 背景：avleague 会按 IP 封禁（2026-12-05 / 12-07 两次实测 403，一封数小时），
+      封禁期间整批「资料补充」只能靠 Wikidata/Wikipedia，只能补生日/简介，
+      **身高/三围/罩杯一个都补不到**（440/503 人长期缺三围）。
+      实测 javbus 演员页稳定可用且字段齐全：
+        河北彩花 → 身高 169cm / 罩杯 E / 胸圍 88 / 腰圍 59 / 臀圍 89 + 头像
+      故作为三围主源之一，排在 AV联盟 之后。
+    """
+
+    name = "javbus_actress"
+    display_name = "JavBus 演员"
+    base_url = "https://www.javbus.com"
+    _MIN_INTERVAL = 3.0     # 站内请求间隔，避免被封
+    _last_ts = 0.0
+
+    _HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+        ),
+        "Accept-Language": "zh-CN,zh;q=0.9,ja;q=0.8",
+    }
+
+    async def _throttle(self) -> None:
+        wait = JavBusActressScraper._last_ts + self._MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        JavBusActressScraper._last_ts = time.monotonic()
+
+    async def _get(self, url: str) -> Optional[str]:
+        await self._throttle()
+        async with AsyncHttpClient(timeout=25) as client:
+            return await client.get_text(url, headers=self._HEADERS)
+
+    async def search(self, name: str) -> Optional[str]:
+        """站内搜索演员：/searchstar/{name} → 第一个 /star/xxx 链接。"""
+        try:
+            html = await self._get(f"{self.base_url}/searchstar/{quote(name)}")
+        except Exception as e:
+            logger.debug(f"JavBus 演员搜索失败 {name}: {type(e).__name__} {e}")
+            return None
+        if not html:
+            return None
+        try:
+            doc = etree.fromstring(html, etree.HTMLParser())
+        except Exception:
+            return None
+        links = doc.xpath('//a[contains(@href, "/star/")]')
+        if not links:
+            return None
+        try:
+            from app.scraper.wikipedia_scraper import names_match
+
+            for a in links:
+                text = "".join(a.xpath(".//text()")).strip()
+                href = a.get("href", "")
+                if href and text and names_match(name, text):
+                    return href if href.startswith("http") else f"{self.base_url}{href}"
+        except Exception:
+            pass
+        href = links[0].get("href", "")
+        return (href if href.startswith("http") else f"{self.base_url}{href}") if href else None
+
+    async def scrape_profile(self, url: str) -> Optional[ActorProfile]:
+        try:
+            html = await self._get(url)
+        except Exception as e:
+            logger.debug(f"JavBus 演员页抓取失败 {url}: {type(e).__name__} {e}")
+            return None
+        if not html:
+            return None
+        try:
+            doc = etree.fromstring(html, etree.HTMLParser())
+        except Exception:
+            return None
+
+        boxes = doc.xpath('//div[contains(@class, "avatar-box")]')
+        if not boxes:
+            return None
+        box = boxes[0]
+        text = " | ".join(t.strip() for t in box.xpath(".//text()") if t.strip())
+
+        def _num(label: str) -> Optional[int]:
+            # label 支持 "胸圍|胸围" 这种多写法交替
+            m = re.search(rf"(?:{label})\s*[:：]\s*(\d{{2,3}})", text)
+            return int(m.group(1)) if m else None
+
+        cup_m = re.search(r"罩杯\s*[:：]\s*([A-K])", text, re.IGNORECASE)
+        hobby_m = re.search(r"愛好\s*[:：]\s*([^|]+)", text)
+
+        title = (doc.xpath("//title/text()") or [""])[0]
+        page_name = title.split(" - ")[0].strip() or (text.split(" | ")[0] if text else "")
+
+        avatar_url = None
+        imgs = box.xpath(".//img/@src")
+        if imgs and imgs[0]:
+            src = imgs[0]
+            # 无头像时站点给占位图 nowprinting.gif，别当头像写进库
+            if "nowprinting" not in src.lower():
+                avatar_url = src if src.startswith("http") else f"{self.base_url}{src}"
+
+        profile = ActorProfile(
+            name=page_name,
+            height=_num("身高"),
+            bust=_num("胸圍|胸围"),
+            waist=_num("腰圍|腰围"),
+            hip=_num("臀圍|臀围"),
+            cup=cup_m.group(1).upper() if cup_m else None,
+            hobby=hobby_m.group(1).strip() if hobby_m else None,
+            avatar_url=avatar_url,
+            source=self.name,
+            source_url=url,
+        )
+        # 只有头像、没有三围/身高/罩杯的页面（如仅有占位页）不算有效资料
+        if not any((profile.height, profile.bust, profile.cup)):
+            return None
+        return profile
+
+
+
+_DISPLAY_PAREN_RE = re.compile(r"[（(]([^）)]*)[）)]")
+
+
+def split_display_name(name: str) -> tuple[str, list[str]]:
+    """把「森沢かな（飯岡かなこ）」拆成主名 + 别名列表。
+
+    🔴 2026-12-04：库里不少演员名是把别名塞在括号里的（扫描时按文件夹名拼的），
+      直接整串拿去站内搜索必然 0 结果（实测：森沢かな（飯岡かなこ）42 部、
+      Rio（柚木ティナ）43 部、北條麻妃 等全部 not_found）。
+      这里拆出主名优先搜，别名在主名无结果时再逐个补搜。
+    """
+    if not name:
+        return "", []
+    raw = str(name).strip()
+    primary = _DISPLAY_PAREN_RE.sub("", raw).strip(" 　-—_·")
+    alts: list[str] = []
+    _STOP = {"旧名", "別名", "本名", "又名", "原名", "旧芸名", "別名義", "旧名義"}
+    for inner in _DISPLAY_PAREN_RE.findall(raw):
+        for part in re.split(r"[、,，/／;；・]", inner):
+            p = part.strip(" 　-—_·：:")
+            if not p or p in _STOP or p == primary or p in alts:
+                continue
+            alts.append(p)
+    return (primary or raw), alts
 
 class ActorProfileScraper:
     """
@@ -1068,15 +1484,31 @@ class ActorProfileScraper:
         # 延迟导入避免循环依赖
         from app.scraper.wikipedia_scraper import WikidataScraper, WikipediaScraper
         self._scrapers: list[BaseActorProfileScraper] = [
-            AvLeagueScraper(),   # AV联盟（新人资料全、更新快，作为第一演员补充来源）
-            DMMActressScraper(),
-            JavWikiScraper(),
-            AVOpenScraper(),
-            AVWikiDBSraper(),
-            WikidataScraper(),   # Wikidata SPARQL 查询（结构化权威数据）
-            WikipediaScraper(),  # Wikipedia 兜底（轻量级摘要）
+            AvLeagueScraper(),      # AV联盟：三围/生日/出身/出道/社交/标签最全
+            JavBusActressScraper(),  # JavBus 演员页：AV联盟 403 时的三围/身高/罩杯备用源
+            DMMApiActressScraper(),  # DMM 官方 API：补 AV联盟 缺的字段（需 api_id/affiliate_id）
+            # 🔴 2026-12-04 服务器实测后注销以下源（类保留，源站恢复可加回源序）：
+            #   DMMActressScraper  → /idol/-/list/=/keyword=X/ 全 404；dmm.co.jp 已改
+            #                        Next.js + JS 年龄确认，服务端 HTML 无任何演员数据
+            #   JavWikiScraper     → javwiki.com 域名废弃，DNS 无解析
+            #   AVOpenScraper      → /search?q=X 恒返回同一 7KB 空壳页，0 个 /actress/ 链接
+            #   AVWikiDBSraper     → 服务器出口 IP 被 TLS 指纹封禁，403；直连也被重置
+            # 每多留一个死源，每个演员就多花 10~40 秒无效重试并刷屏错误日志。
+            WikidataScraper(),   # Wikidata（结构化：出生日期/出生地/图片）
+            WikipediaScraper(),  # Wikipedia ja→zh→en（简介/头像/生日）
             GfriendsScraper(),   # 头像库放最后
         ]
+
+    #: 逐源合并的字段（只填空值，已有值一律不覆盖）
+    MERGE_FIELDS = (
+        "name_jp", "name_en", "alias", "avatar_url", "birth_date", "height",
+        "bust", "waist", "hip", "cup", "birthplace", "hobby", "intro",
+        "zodiac", "debut_year",
+    )
+    #: 这些字段都齐了就不再请求后续源（省时间、避开 avleague 限速）
+    CORE_FIELDS = (
+        "birth_date", "height", "bust", "waist", "hip", "cup", "birthplace", "avatar_url",
+    )
 
     async def get_profile(
         self,
@@ -1084,16 +1516,14 @@ class ActorProfileScraper:
         name_jp: Optional[str] = None,
         preferred_sources: Optional[list[str]] = None,
     ) -> Optional[ActorProfile]:
-        """
-        获取演员资料（自动尝试多个来源）
+        """按源序**逐字段合并**演员资料（2026-12-04 改造）。
 
-        Args:
-            name: 演员姓名
-            name_jp: 日文名
-            preferred_sources: 优先使用的来源列表
-
-        Returns:
-            演员资料，未找到返回None
+        原实现「第一个返回资料的源即整份采用」：AV联盟 没有出道年份时，
+        即使 DMM/百科 有也永远补不进来。现改为：
+          1. 按源序依次请求；
+          2. 每个源只用来**填空字段**（已有值不覆盖，先到先得）；
+          3. 核心字段（生日/身高/三围/罩杯/出身/头像）齐了就停止请求后续源；
+          4. 全部源都没有任何字段 → 返回 None。
         """
         # 按优先级尝试
         scrapers_to_use = []
@@ -1109,27 +1539,104 @@ class ActorProfileScraper:
             if scraper not in scrapers_to_use:
                 scrapers_to_use.append(scraper)
 
+        merged = ActorProfile(name=name)
+        used: list[str] = []
         last_error = None
+
+        # 主名优先，括号里的别名作为后备（多数情况主名就能命中，不额外发请求）
+        # ⚠️ 例外：主名是「纯英文短名」（Rio / MINAMO / JULIA）时歧义极大，
+        #    实测 Rio（柚木ティナ）用主名匹配到另一个同名女优（105cm/J 完全不是她），
+        #    这类改为先用括号里的日文别名搜。
+        primary, alt_names = split_display_name(name)
+        _cjk = re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", primary or "")
+        variants_alias_first = bool(alt_names) and not _cjk and len(primary or "") <= 10
+        if variants_alias_first:
+            search_variants = alt_names + [primary]
+        else:
+            search_variants = [primary] + [a for a in alt_names if a != primary]
+
         for scraper in scrapers_to_use:
-            try:
-                profile = await scraper.get_profile(name, name_jp)
+            if all(getattr(merged, f, None) for f in self.CORE_FIELDS):
+                break  # 核心字段已齐，省掉后续请求
+            if SOURCE_BREAKER.should_skip(scraper.name):
+                continue
+            profile = None
+            for vi, query in enumerate(search_variants):
+                try:
+                    profile = await scraper.get_profile(
+                        query, name_jp if vi == 0 else None
+                    )
+                except Exception as e:
+                    last_error = e
+                    logger.debug(f"来源 {scraper.name} 获取失败 {query}: {e}")
+                    profile = None
                 if profile and profile.name:
-                    logger.info(f"演员 {name} 资料获取成功: {scraper.name}")
-                    # 后处理：根据出生日期补算星座（v3.4 新增）
-                    if not profile.zodiac and profile.birth_date:
-                        profile.zodiac = compute_zodiac(profile.birth_date)
-                    # 尝试从简介中解析出道年份
-                    if not profile.debut_year and profile.intro:
-                        profile.debut_year = parse_debut_year(profile.intro)
-                    return profile
-            except Exception as e:
-                last_error = e
-                logger.debug(f"来源 {scraper.name} 获取失败: {e}")
+                    if vi > 0:
+                        logger.info(f"演员 {name} 主名无结果，用别名「{query}」命中 {scraper.name}")
+                    break
+                profile = None
+            if not profile or not profile.name:
+                continue
 
-        if last_error:
-            logger.debug(f"所有来源获取失败: {last_error}")
+            got = False
+            for f in self.MERGE_FIELDS:
+                if getattr(merged, f, None):
+                    continue
+                value = getattr(profile, f, None)
+                if value:
+                    setattr(merged, f, value)
+                    got = True
+            if profile.social_links:
+                before = dict(merged.social_links or {})
+                before.update({k: v for k, v in profile.social_links.items() if v})
+                if before != (merged.social_links or {}):
+                    merged.social_links = before
+                    got = True
+            if getattr(profile, "tags", None):
+                merged.tags = list(dict.fromkeys((merged.tags or []) + list(profile.tags))) or None
+                got = True
 
-        return None
+            used.append(scraper.name)
+            if not merged.source:
+                merged.source = profile.source or scraper.name
+                merged.source_url = profile.source_url
+
+            # 来源标题与演员名不同 ⇒ 多半是「艺名/曾用名」（如 田中レモン → 楓カレン）。
+            # 记进 alias 供人工识别合并，避免下次又被判成「查无此人」。
+            try:
+                from app.scraper.wikipedia_scraper import names_match
+
+                pname = (profile.name or "").strip()
+                if pname and not names_match(name, pname):
+                    parts = [x.strip() for x in (merged.alias or "").split(",") if x.strip()]
+                    if pname not in parts and pname != (name or "").strip():
+                        parts.append(pname)
+                        merged.alias = ",".join(parts)
+                        logger.info(f"演员 {name} 来源标题为「{pname}」，按艺名记入 alias")
+            except Exception:
+                pass
+            logger.info(
+                f"演员 {name} 资料命中 {scraper.name}"
+                f"（{'新增字段' if got else '无新增字段'}，累计来源 {len(used)} 个）"
+            )
+
+        if not used:
+            if last_error:
+                logger.debug(f"所有来源获取失败: {last_error}")
+            return None
+
+        # 后处理：星座按生日补算；出道年份尝试从简介解析
+        if not merged.zodiac and merged.birth_date:
+            merged.zodiac = compute_zodiac(merged.birth_date)
+        if not merged.debut_year and merged.intro:
+            merged.debut_year = parse_debut_year(merged.intro)
+
+        if not any(getattr(merged, f, None) for f in self.MERGE_FIELDS):
+            return None
+
+        if len(used) > 1:
+            logger.info(f"演员 {name} 资料由 {len(used)} 个来源合并: {'+'.join(used)}")
+        return merged
 
     async def get_avatar(self, name: str, name_jp: Optional[str] = None) -> Optional[str]:
         """

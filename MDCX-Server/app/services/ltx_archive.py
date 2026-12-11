@@ -485,6 +485,26 @@ def save_avatars(avatars: dict) -> int:
     return n
 
 
+_LTX_CODE_ALPHA_RE = re.compile(r"^([A-Z]+)-0*(\d+)$")
+_LTX_CODE_ALPHA_NODASH_RE = re.compile(r"^([A-Z]+)0*(\d+)$")
+
+
+def norm_ltx_code(code) -> str:
+    """番号归一化，用于「线上 vs 本地」比对。
+
+    🔴 2026-12-06：线上库写 ``AJBD-001``，本地扫描出来的番号是 ``AJBD-0001``
+      （前导零位数不同），直接字符串比较永远不相等 ⇒ 明明有 LTX 却一直显示缺失
+      （用户实测 AJBD-0001 絶対少女 葵つかさ）。这里把数字段的前导零统一去掉。
+    """
+    c = str(code or "").strip().upper().replace("_", "-")
+    if not c:
+        return ""
+    m = _LTX_CODE_ALPHA_RE.match(c) or _LTX_CODE_ALPHA_NODASH_RE.match(c)
+    if m:
+        return f"{m.group(1)}-{int(m.group(2))}"
+    return c
+
+
 def local_jav_ltx_codes() -> set[str]:
     from app.config.manager import DATA_DIR
 
@@ -499,7 +519,7 @@ def local_jav_ltx_codes() -> set[str]:
                 "SELECT code FROM movies WHERE COALESCE(is_hd_uncensored,0)=1",
                 label="ltx:local_jav_ltx_codes",
             )
-            return {str(r[0]).upper() for r in rows if r[0]}
+            return {norm_ltx_code(r[0]) for r in rows if r[0]}
         finally:
             c.close()
     except Exception:
@@ -792,7 +812,7 @@ def list_actors() -> dict:
         actor = actor or "(未知演员)"
         a = agg.setdefault(actor, {"count": 0, "have": 0, "missing": 0})
         a["count"] += 1
-        if norm in local:
+        if norm_ltx_code(norm) in local:
             a["have"] += 1
         else:
             a["missing"] += 1
@@ -883,7 +903,7 @@ def actor_items(actor: str) -> dict:
                 "javdb_url": javdb_url or "",
                 "subtitle_url": subtitle_url or "",
                 "comments": comments,
-                "owned": norm in local,
+                "owned": norm_ltx_code(norm) in local,
                 "date": rdate or "",
                 "maker": maker or "",
                 "score": score,
@@ -1092,7 +1112,7 @@ def playlist_items(list_id: int) -> dict:
             "code": code, "title": title or "", "title_ja": title_ja or "",
             "cover": _cover_view(norm, cover_file, cover_url),
             "resources": resources, "subtitle_url": sub or "",
-            "maker": maker or "", "score": score, "owned": norm in local,
+            "maker": maker or "", "score": score, "owned": norm_ltx_code(norm) in local,
             "added_at": added_at or "",
         })
     return {"id": lst[0], "name": lst[1], "items": items}
@@ -1170,7 +1190,7 @@ def query_gap() -> dict:
             links = []
         g = by_actor.setdefault(actor, {"online": 0, "have": 0, "missing": []})
         g["online"] += 1
-        if norm in local:
+        if norm_ltx_code(norm) in local:
             g["have"] += 1
         elif links:
             missing_with_links += 1

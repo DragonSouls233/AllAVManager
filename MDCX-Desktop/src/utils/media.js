@@ -261,8 +261,27 @@ export const getMovieVersionBadges = (movie) => {
   //   独立成徽标，不与中字/无码混淆；播放器仍按需实时匹配字幕文件。
   if (movie?.has_subtitle) {
     list.push({ text: '字幕', type: 'sub' })
+  } else if (!hasInnerSubtitle(movie)) {
+    // 🔴 2026-12-05：无字幕徽标（用户要求直接看出哪些没字幕去补齐）。
+    //   口径：外挂 has_subtitle=1；内置 = **文件名带 -C**（不能用 is_chinese 列，
+    //   那列会被刮削元数据污染）。两者都没有才标记「无字幕」。
+    list.push({ text: '无字幕', type: 'nosub' })
   }
   return list
+}
+
+/**
+ * 文件名是否带内置字幕标记（-C / -C-LTX / -CH / -CN / -UC / 中字 / 中文）。
+ * 与服务端 app/api/routes/movies.py 的 _filename_has_inner_subtitle 保持同一口径。
+ * 注意 -CD1 这类分卷不能误判：C 后面必须是非字母或结束。
+ */
+export const hasInnerSubtitle = (movie) => {
+  const fp = movie?.file_path || ''
+  if (!fp) return false
+  const base = String(fp).split(/[\\/]/).pop() || ''
+  const stem = base.replace(/\.[^.]+$/, '')
+  if (/中字|中文|chinese/i.test(stem)) return true
+  return /[-_\s](?:C|CH|CN|CHS|CHT|UC)(?=[-_.\s]|LTX|$)/i.test(stem)
 }
 
 /** 版本标记 → el-tag type 颜色映射 */
@@ -275,6 +294,7 @@ export const versionBadgeType = (type) => {
     '4k': 'success',
     hd: 'primary',
     sub: 'info',
+    nosub: 'danger',
   }
   return map[type] || 'info'
 }

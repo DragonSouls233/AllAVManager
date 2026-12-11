@@ -36,7 +36,8 @@ _real_actor_cache: dict = {"ts": 0.0, "names": None}
 _REAL_ACTOR_TTL = 60.0
 
 # 演员作品数缓存：列表页 60s 内不再重复计算（详情页 / 合并操作后自动失效）
-_movie_count_cache: dict = {"ts": 0.0, "counts": None}  # {actor_id: real_count}
+# 2026-12-11：ltx_counts = 每位演员名下 LTX（is_hd_uncensored=1）作品数，供「仅 LTX 演员」筛选
+_movie_count_cache: dict = {"ts": 0.0, "counts": None, "ltx_counts": None}  # {actor_id: real_count}
 
 # 匿名/占位词：刮削或解析时把"空演员"写成的占位文本，不是真人（佚名=匿名）
 _ANON_WORDS = {
@@ -259,7 +260,7 @@ async def api_code_extract_test(data: dict):
 # ========== 只读端点 ==========
 
 
-async def _compute_movie_counts_batch(session, movie_cls, actors) -> dict:
+async def _compute_movie_counts_batch(session, movie_cls, actors, ltx_only: bool = False) -> dict:
     """一次性计算全部演员（含别名）的作品数，替代逐演员 count 的 N+1。
 
     与 ``app.utils.actor_alias.count_actor_movies`` 的匹配语义严格等价：
@@ -272,6 +273,9 @@ async def _compute_movie_counts_batch(session, movie_cls, actors) -> dict:
 
     性能：仅 **一次 DB 往返**（GROUP BY 演员文本 + COUNT），Python 侧用 token 倒排索引
     归因，复杂度与原「演员数 × 逐演员全表扫描」解耦。
+
+    2026-12-11：``ltx_only=True`` 时只统计 LTX（is_hd_uncensored=1）影片，
+    供演员库「仅 LTX 演员」筛选与角标使用；非 jav 模型无该列时返回全 0。
     """
     from collections import defaultdict
 
@@ -305,9 +309,14 @@ async def _compute_movie_counts_batch(session, movie_cls, actors) -> dict:
         return out
 
     # 单次聚合：distinct 演员文本组合 → 影片数
-    rows = (await session.execute(
-        select(*actor_cols, func.count(movie_cls.id)).group_by(*actor_cols)
-    )).all()
+    # 2026-12-11：ltx_only 时限定 is_hd_uncensored=1（LTX 高清无码）
+    stmt = select(*actor_cols, func.count(movie_cls.id))
+    if ltx_only:
+        ltx_col = getattr(movie_cls, "is_hd_uncensored", None)
+        if ltx_col is None:
+            return {a.id: 0 for a in actors}
+        stmt = stmt.where(func.coalesce(ltx_col, 0) == 1)
+    rows = (await session.execute(stmt.group_by(*actor_cols))).all()
 
     group_costs: list = []
     token_groups: dict = defaultdict(list)
@@ -334,6 +343,8 @@ async def list_actors(
     search: Optional[str] = Query(None, description="按名字/日文名/别名搜索"),
     movie_count_filter: Optional[str] = Query(None, description="作品数过滤: all/multi/single"),
     min_movies: int = Query(2, ge=1, le=20, description="多作品阈值(部): multi>=此值归多作品, single<此值归素人"),
+    height_band: Optional[str] = Query(None, description="身高分档: 140_155/156_159/160_165/166_169/170_175/176_180/unknown"),
+    ltx_only: bool = Query(False, description="仅显示有 LTX(is_hd_uncensored) 影片的演员"),
     page: int = Query(1, ge=1),
     page_size: int = Query(60, ge=1, le=240),
 ):
@@ -361,10 +372,12 @@ async def list_actors(
         now = _tm.monotonic()
         c = _movie_count_cache
         counts_map = c["counts"]
-        if counts_map is None or now - c["ts"] >= _REAL_ACTOR_TTL:
+        ltx_counts_map = c.get("ltx_counts")
+        if (counts_map is None or ltx_counts_map is None) or now - c["ts"] >= _REAL_ACTOR_TTL:
             # 单次聚合替代原先「逐演员 count_actor_movies」的 N+1（原 ~36s/60s 周期卡顿）。
             counts_map = await _compute_movie_counts_batch(session, JavMovie, rows)
-            c.update({"ts": now, "counts": counts_map})
+            ltx_counts_map = await _compute_movie_counts_batch(session, JavMovie, rows, ltx_only=True)
+            c.update({"ts": now, "counts": counts_map, "ltx_counts": ltx_counts_map})
 
         # 真演员过滤（传入 real_counts 供 3-假名规则使用）
         items = [a for a in rows if _is_real_actor(a, real_names, counts_map)]
@@ -377,20 +390,52 @@ async def list_actors(
                      or (a.alias and key in a.alias.lower())]
 
         # 用实时数过滤 + 排序（降序：作品多的在前）
+        # 2026-12-11：ltx_only 时「多作品 / 素人」也按 LTX 数判定，
+        # 否则一个有 30 部普通片、只有 1 部 LTX 的演员会被误归进「多作品」。
+        base_counts = ltx_counts_map if ltx_only else counts_map
         if movie_count_filter == "multi":
-            items = [a for a in items if counts_map.get(a.id, 0) >= min_movies]
+            items = [a for a in items if base_counts.get(a.id, 0) >= min_movies]
         elif movie_count_filter == "single":
-            items = [a for a in items if counts_map.get(a.id, 0) < min_movies]
-        items.sort(key=lambda a: counts_map.get(a.id, 0), reverse=True)
+            items = [a for a in items if base_counts.get(a.id, 0) < min_movies]
+
+        # 身高分档过滤（2026-12-04）：身高存字符串（如 '159'），在 Python 侧转 int 比较。
+        # unknown = 身高为空/0/非数字；其余档位为闭区间。与作品数过滤叠加生效。
+        _HEIGHT_BANDS = {
+            "140_155": (140, 155), "156_159": (156, 159),
+            "160_165": (160, 165), "166_169": (166, 169),
+            "170_175": (170, 175), "176_180": (176, 180),
+        }
+        if height_band:
+            def _band_h(actor):
+                raw = getattr(actor, "height", None)
+                try:
+                    return int(str(raw).strip())
+                except (TypeError, ValueError):
+                    return None
+
+            if height_band == "unknown":
+                items = [a for a in items if not _band_h(a)]
+            elif height_band in _HEIGHT_BANDS:
+                lo, hi = _HEIGHT_BANDS[height_band]
+                items = [a for a in items if (h := _band_h(a)) is not None and lo <= h <= hi]
+
+        # 2026-12-11：「仅 LTX 演员」——只保留名下有 LTX（is_hd_uncensored=1）影片的演员
+        if ltx_only:
+            items = [a for a in items if ltx_counts_map.get(a.id, 0) > 0]
+
+        # LTX 模式下按 LTX 作品数排序，否则按总作品数
+        items.sort(key=lambda a: (ltx_counts_map.get(a.id, 0) if ltx_only else counts_map.get(a.id, 0)), reverse=True)
 
         total = len(items)
         page_items = items[(page - 1) * page_size: page * page_size]
         # alias / merged_from：让列表页能直观标出「这个演员合并过哪些旧名」
         from app.utils.actor_alias import merged_from_names
         return {"total": total, "items": [{"id": a.id, "name": a.name, "movie_count": counts_map.get(a.id, 0),
+                 "ltx_count": ltx_counts_map.get(a.id, 0),
                  "module_type": "jav",
                  "alias": a.alias, "merged_from": merged_from_names(a),
-                 "source": a.source, "avatar_url": a.avatar_url} for a in page_items]}
+                 "source": a.source, "avatar_url": a.avatar_url,
+                 "height": getattr(a, "height", None)} for a in page_items]}
     finally:
         await session.close()
 
@@ -794,6 +839,9 @@ async def list_movies(
     is_uncensored: Optional[int] = Query(None, description="1=仅无码"),
     is_hd_uncensored: Optional[int] = Query(None, description="1=仅高清无码（文件名 -LTX / -C-LTX，2026-10-22 新增）"),
     has_subtitle: Optional[int] = Query(None, description="1=仅含外挂字幕（同目录 .srt/.ass/.vtt 等，2026-11-11 新增）"),
+    subtitle_state: Optional[str] = Query(
+        None, description="字幕状态：has=有（本地 .srt 或文件名 -C）/ none=两者都没有（2026-12-05）"
+    ),
     solo: Optional[int] = Query(None, description="1=仅单人作品（actor 字段恰好一个演员）"),
     info_state: Optional[str] = Query(None, description="complete=信息全 / incomplete=信息不全（NFO+封面+预览图）"),
     sort: Optional[str] = Query(None, description="排序字段: created_at, release_date, duration, rating, code。前缀-表示降序；code 为番号自然排序（ABC-001 < ABC-002 < ABC-010）"),
@@ -803,7 +851,7 @@ async def list_movies(
     session = await db.get_session()
     try:
         from app.db.jav_models import JavMovie
-        from sqlalchemy import select, func, or_, case, Integer
+        from sqlalchemy import select, func, or_, not_, case, Integer
         import re
 
         # 番号自然排序键：字母前缀 + 数字部分（ABC-001 < ABC-002 < ABC-010）
@@ -846,6 +894,21 @@ async def list_movies(
         if has_subtitle:
             # 🔴 2026-11-11：仅含外挂字幕（扫描时按同目录字幕判定并落库）。
             filters.append(JavMovie.has_subtitle == 1)
+        if subtitle_state in ("has", "none"):
+            # 2026-12-05：有字幕 = 本地 .srt 或 文件名 -C；无字幕 = 两者都没有。
+            # 口径统一在 app/services/subtitle_rules.py（通用 /movies 端点同源）。
+            from app.services.subtitle_rules import jav_inner_subtitle_codes
+
+            inner_codes = jav_inner_subtitle_codes()
+            ext = JavMovie.has_subtitle == 1
+            if subtitle_state == "has":
+                filters.append(
+                    or_(ext, JavMovie.code.in_(inner_codes)) if inner_codes else ext
+                )
+            else:
+                filters.append(not_(ext))
+                if inner_codes:
+                    filters.append(not_(JavMovie.code.in_(inner_codes)))
         if solo:
             # v3.1 单人筛选：actor 字段非空且不含分隔符（不靠 MovieActor 表，其恒为空）
             filters.append(JavMovie.actor.isnot(None))
@@ -3810,14 +3873,13 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
         logger.warning("[ltx] 片单落库失败（不影响影片库）: %s: %s",
                        type(e).__name__, str(e)[:160])
     started = ltx_archive.start_download()
-    # 2026-11-13：线上有字幕链接的 LTX 影片 → jav 库 has_subtitle=1，
-    # 使 LTX 影片库封面统一显示字幕徽标（与本地 SRT 判定共用该字段，前端零改动）。
-    # 云端字幕链接不依赖 NAS 媒体盘，NAS 掉线时也能正确标记。
+    # 🔴 2026-12-05 停用：原逻辑把「线上有字幕链接」折算成 jav 库 has_subtitle=1，
+    #    导致影片库封面显示「字幕」徽标，但该片既没有本地 .srt 也不是 -C 中字版
+    #    （用户实测 ATID-657，X:\LTX\... 无字幕文件却显示字幕）。
+    #    现在口径：影片库 has_subtitle 只代表**本地同目录字幕**；线上可下载字幕
+    #    只在「LTX 补全」页展示（ltx.db.ltx_items.subtitle_url）。
+    #    存量脏标记用 POST /jav/ltx/subtitle-rescan 按本地文件重算。
     subtitles_marked = 0
-    try:
-        subtitles_marked = ltx_archive.sync_jav_ltx_subtitles()
-    except Exception:
-        logger.warning("[ltx] 标记 LTX 字幕失败", exc_info=True)
     st = ltx_archive.record_sync_result(
         True, 200, n, len(data.get("items") or []), attempts, ""
     )
@@ -3834,6 +3896,22 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
     }
 
 
+_ltx_refresh_lock = None
+
+
+def _ltx_lock():
+    """刷新互斥锁（懒创建，避免模块导入时创建绑定错误事件循环）。
+
+    🔴 2026-12-07：LTX 站点会话握手限流 1 次/分钟。之前没有并发保护，手动点刷新
+      + 定时任务 / 多点几次会同时握手 ⇒ 日志刷出成片的「握手 HTTP 429，15s 后重试」，
+      整体要等好几分钟才成功。这里保证同一时间只有一个刷新在执行。
+    """
+    global _ltx_refresh_lock
+    if _ltx_refresh_lock is None:
+        _ltx_refresh_lock = asyncio.Lock()
+    return _ltx_refresh_lock
+
+
 @router.post("/ltx-snapshot/refresh")
 async def refresh_ltx_snapshot(
     attempts: int = Query(2, ge=1, le=5, description="429/5xx 时的尝试次数（含首次）"),
@@ -3841,10 +3919,17 @@ async def refresh_ltx_snapshot(
     """抓取线上 LTX 库 → 写入 SQLite（增量 upsert + 头像映射）→ 后台下载封面/头像。"""
     import asyncio as _asyncio
 
+    lock = _ltx_lock()
+    try:
+        await _asyncio.wait_for(lock.acquire(), timeout=0.2)
+    except (_asyncio.TimeoutError, TimeoutError):
+        return {"ok": False, "busy": True, "message": "已有刷新任务在执行，请稍候再试"}
     try:
         return await _asyncio.to_thread(_do_ltx_refresh, attempts)
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail="抓取失败: %s" % str(e))
+    finally:
+        lock.release()
 
 
 @router.get("/ltx-snapshot/status")
@@ -4097,3 +4182,60 @@ async def reload_jav_movie_nfo(movie_id: int):
         return await regenerate_movie_nfo(session, JavMovie, movie_id)
     finally:
         await session.close()
+
+
+
+@router.post("/ltx/subtitle-rescan")
+async def rescan_ltx_local_subtitles(limit: int = 3000):
+    """按「本地同目录字幕文件」重算 LTX 影片的 has_subtitle。
+
+    🔴 背景（2026-12-05）：ltx 快照曾把「线上有字幕链接」折算成 has_subtitle=1，
+    影片库封面因此对没有本地字幕的片子也显示「字幕」徽标（实测 ATID-657：
+    X://LTX//... 既无 .srt 也不是 -C 版本）。线上字幕现在只在「LTX 补全」页展示，
+    影片库的 has_subtitle 必须只反映本地文件。
+
+    判定：find_external_subtitle(file_path, code) —— 同目录 .srt/.ass/.vtt 等。
+    文件不存在（NAS 掉线）时跳过，不清零，避免误伤。
+    """
+    import sqlite3
+    from pathlib import Path as _Path
+
+    from app.config.manager import get_config_manager
+    from app.tasks.base_scanner import find_external_subtitle
+
+    db_file = _Path(get_config_manager().computed.data_dir) / "database" / "jav.db"
+
+    def _work() -> dict:
+        stats = {"scanned": 0, "set_1": 0, "set_0": 0, "unchanged": 0, "skipped_no_file": 0}
+        conn = sqlite3.connect(str(db_file), timeout=30)
+        try:
+            rows = conn.execute(
+                "SELECT id, code, file_path, coalesce(has_subtitle,0) FROM movies "
+                "WHERE is_hd_uncensored=1 AND coalesce(file_path,'')<>'' LIMIT ?",
+                (max(1, min(int(limit or 3000), 20000)),),
+            ).fetchall()
+            for mid, code, fp, cur in rows:
+                stats["scanned"] += 1
+                try:
+                    if not _Path(fp).exists():
+                        stats["skipped_no_file"] += 1
+                        continue
+                except OSError:
+                    stats["skipped_no_file"] += 1
+                    continue
+                has = bool(find_external_subtitle(fp, code))
+                if has and not cur:
+                    conn.execute("UPDATE movies SET has_subtitle=1 WHERE id=?", (mid,))
+                    stats["set_1"] += 1
+                elif not has and cur:
+                    conn.execute("UPDATE movies SET has_subtitle=0 WHERE id=?", (mid,))
+                    stats["set_0"] += 1
+                else:
+                    stats["unchanged"] += 1
+            conn.commit()
+        finally:
+            conn.close()
+        logger.info("[ltx] 本地字幕重算完成: %s", stats)
+        return stats
+
+    return await asyncio.to_thread(_work)

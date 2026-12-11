@@ -627,6 +627,22 @@ export const routes = [
         meta: { title: 'JAV · LTX 影片库' }
       },
       {
+        // 2026-12-11：LTX 演员页——复用演员库那套卡片，只列「名下有 LTX 影片」的演员，
+        // 数字按 LTX 计；点进详情默认停在「仅 LTX」，只看到名下 LTX 番号。
+        // 详情仍复用 ActorDetail.vue（按路径首段判模块，/jav/ltx-actors/123 → jav），
+        // 路由名必须以 ActorDetail 结尾，ActorDetail 的复用 watch 才会重载。
+        path: 'jav/ltx-actors',
+        name: 'JavLtxActors',
+        component: () => import('@/views/jav/LtxActors.vue'),
+        meta: { title: 'JAV · LTX 演员' }
+      },
+      {
+        path: 'jav/ltx-actors/:id',
+        name: 'JavLtxActorDetail',
+        component: () => import('@/views/ActorDetail.vue'),
+        meta: { title: 'JAV · LTX 演员详情' }
+      },
+      {
         // 2026-11-16：LTX 补全对比——拉线上 https://ltxlib.dpdns.org 片单（加密会话），与本地高清无码
         // 番号做差，按演员分组，一键复制缺失下载链接（ed2k/磁力）。
         path: 'jav/ltx-gap',

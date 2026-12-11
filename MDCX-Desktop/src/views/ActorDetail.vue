@@ -121,6 +121,17 @@
             <el-tab-pane label="作品列表" name="list" />
             <el-tab-pane label="时间线" name="timeline" />
           </el-tabs>
+          <!-- 2026-12-11：全部 / 仅 LTX —— 只留这位演员名下的 LTX 番号 -->
+          <el-radio-group
+            v-if="supportsLtx && activeTab === 'list'"
+            v-model="movieScope"
+            size="small"
+            class="scope-switch"
+            @change="onScopeChange"
+          >
+            <el-radio-button label="all">全部</el-radio-button>
+            <el-radio-button label="ltx">仅 LTX（{{ ltxTotal }}）</el-radio-button>
+          </el-radio-group>
         </div>
       </template>
 
@@ -148,11 +159,11 @@
           <el-empty v-if="!moviesLoading && !movies.length" description="暂无作品" />
         </div>
 
-        <div v-if="movieTotal > 0" class="pagination">
+        <div v-if="listTotal > 0" class="pagination">
           <el-pagination
             v-model:current-page="page"
             :page-size="pageSize"
-            :total="movieTotal"
+            :total="listTotal"
             layout="total, prev, pager, next"
             @current-change="loadMovies"
           />
@@ -384,6 +395,13 @@ const moviesLoading = ref(false)
 const actor = ref(null)
 const movies = ref([])
 const movieTotal = ref(0)
+// 作品列表当前口径下的条数（用于分页）；全部/仅 LTX 切换时各算各的
+const listTotal = ref(0)
+// LTX 口径：名下 LTX 影片数（详情接口返回），>0 才显示「仅 LTX」切换
+const ltxTotal = ref(0)
+const movieScope = ref('all')
+const supportsLtx = computed(() => moduleType.value === 'jav'
+  && (ltxTotal.value > 0 || movieScope.value === 'ltx'))
 const starringTotal = ref(0)
 const coStarTotal = ref(0)
 const page = ref(1)
@@ -442,6 +460,8 @@ const heroMeta = computed(() => {
   if (a.cup) rows.push({ icon: 'user', value: `${a.cup} Cup` })
   if (a.height) rows.push({ icon: 'ruler', value: `${a.height} cm` })
   if (a.age) rows.push({ icon: 'calendar', value: `${a.age} 岁` })
+  // 2026-12-11：LTX 读数——这位名下有多少部高清无码，一眼可见
+  if (ltxTotal.value > 0) rows.push({ icon: 'film', value: ltxTotal.value, text: '部 LTX' })
   return rows
 })
 
@@ -517,6 +537,8 @@ const scrapeProfile = async () => {
     const data = res.data || res
     if (data && data.status === 'not_found') {
       ElMessage.warning(`未找到 ${actor.value.name} 的资料`)
+    } else if (data && data.status === 'no_update') {
+      ElMessage.info(data.message || '资料已完整，无需补充')
     } else {
       ElMessage.success(`已补充 ${actor.value.name} 的资料`)
       await loadActor()
@@ -646,6 +668,7 @@ const loadActor = async () => {
     const res = await api.getActor(actorId.value, moduleType.value)
     actor.value = res.actor || res
     movieTotal.value = res.movie_count || 0
+    ltxTotal.value = res.ltx_movie_count || 0
   } catch (e) {
     console.error(e)
   } finally {
@@ -659,10 +682,12 @@ const loadMovies = async () => {
     const api = await getApi()
     const res = await api.getActorMovies(actorId.value, {
       page: page.value,
-      page_size: pageSize.value
+      page_size: pageSize.value,
+      ltx_only: movieScope.value === 'ltx' ? true : undefined
     }, moduleType.value)
     movies.value = res.items || []
-    movieTotal.value = res.total || movieTotal.value
+    listTotal.value = res.total || 0
+    if (typeof res.ltx_total === 'number') ltxTotal.value = res.ltx_total
     if (typeof res.starring_total === 'number') starringTotal.value = res.starring_total
     if (typeof res.co_star_total === 'number') coStarTotal.value = res.co_star_total
   } catch (e) {
@@ -670,6 +695,12 @@ const loadMovies = async () => {
   } finally {
     moviesLoading.value = false
   }
+}
+
+// 全部 / 仅 LTX：回到第一页重取（后端按 ltx_only 过滤）
+function onScopeChange() {
+  page.value = 1
+  loadMovies()
 }
 
 // 加载时间线（v3.4 新增）
@@ -917,6 +948,11 @@ const loadAll = () => {
   actor.value = null
   movies.value = []
   movieTotal.value = 0
+  listTotal.value = 0
+  // 从 LTX 演员页进来（?ltx=1）→ 默认只看 LTX 番号；普通演员库进来 → 全部
+  movieScope.value = String(route.query.ltx || '') === '1' ? 'ltx' : 'all'
+  ltxTotal.value = 0
+  page.value = 1
   timeline.value = null
   selectedYear.value = null
   actorTags.value = []
@@ -1098,6 +1134,8 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
 }
+
+.card-header .scope-switch { flex-shrink: 0; margin-left: 12px; }
 
 .count {
   color: var(--text-secondary);

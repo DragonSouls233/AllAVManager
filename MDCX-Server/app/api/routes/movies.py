@@ -13,7 +13,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Body, Request, BackgroundTasks
 from pydantic import BaseModel
-from sqlalchemy import select, func, and_, or_, case, Integer, delete as sa_delete
+from sqlalchemy import select, func, and_, or_, case, Integer, false, delete as sa_delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -164,6 +164,7 @@ class MovieResponse(BaseModel):
     source: Optional[str] = None
     source_url: Optional[str] = None
     is_uncensored: Optional[bool] = None
+    is_hd_uncensored: Optional[bool] = None
     is_mosaic: Optional[bool] = None
     is_chinese: Optional[bool] = None
     is_leak: Optional[bool] = None
@@ -206,12 +207,20 @@ async def list_movies(
     tag_ids: Optional[str] = Query(None, description="多个标签ID，逗号分隔，如 '1,2,3'"),
     tag_mode: str = Query("OR", description="标签筛选模式: OR（任一匹配）/ AND（全部匹配）"),
     actor_id: Optional[int] = None,
+    is_uncensored: Optional[bool] = Query(None, description="True=仅无码（is_uncensored=1）"),
+    is_hd_uncensored: Optional[bool] = Query(
+        None, description="True=仅高清无码（-LTX/-C-LTX，仅 jav 模型有此列）"
+    ),
     is_favorite: Optional[bool] = Query(None, description="仅收藏: true仅收藏 / false仅非收藏 / null全部"),
     favorite_group_id: Optional[int] = Query(None, description="收藏夹分组ID，配合 is_favorite=true 使用"),
     min_rating: Optional[float] = Query(None, description="评分下限（含）"),
     max_rating: Optional[float] = Query(None, description="评分上限（含）"),
     letter: Optional[str] = Query(None, description="番号首字母过滤（A-Z 或 #，#表示数字开头）"),
     has_subtitle: Optional[int] = Query(None, description="1=仅含外挂字幕（同目录 .srt/.ass/.vtt 等，2026-11-11 新增，仅 jav 模块生效）"),
+    subtitle_state: Optional[str] = Query(
+        None,
+        description="字幕状态（仅 jav 生效）：has=有字幕（外挂或内置）/ none=两者都无 / embedded=仅内置字幕轨",
+    ),
     sort: Optional[str] = Query(None, description="排序字段: release_date, duration, play_count, title, file_size, rating, last_played_at, code。前缀-表示降序；code 为番号自然排序（ABC-001 < ABC-002 < ABC-010）"),
     seed: Optional[int] = Query(None, description="随机种子，提供时按种子做可复现随机排序"),
     module: str = Query("jav"),
@@ -249,7 +258,7 @@ async def list_movies(
         not search and not sort and seed is None
         and not tag_id_list and is_favorite is None
         and favorite_group_id is None and min_rating is None and max_rating is None
-        and not letter and has_subtitle is None
+        and not letter and has_subtitle is None and subtitle_state is None
     )
     cache_key = (
         f"movies:list:{module}:{page}:{page_size}:{status}:{maker}:{studio}:{series}:{tag_id}:{actor_id}"
@@ -350,9 +359,35 @@ async def list_movies(
         elif len(norm) == 1 and norm.isalpha():
             query = query.where(func.upper(func.substr(MovieModel.code, 1, 1)) == norm)
 
+    # 无码 / 高清无码（-LTX/-C-LTX）筛选 —— 仅模型有该列时生效（jav 有，其它模块无）
+    if is_uncensored and hasattr(MovieModel, "is_uncensored"):
+        query = query.where(MovieModel.is_uncensored == 1)
+    if is_hd_uncensored and hasattr(MovieModel, "is_hd_uncensored"):
+        query = query.where(MovieModel.is_hd_uncensored == 1)
+
     # 外挂字幕筛选（仅 jav 等已落库 has_subtitle 列的模块生效；其它模块模型无该列则跳过）
     if has_subtitle and hasattr(MovieModel, "has_subtitle"):
         query = query.where(MovieModel.has_subtitle == 1)
+
+    # 字幕状态筛选（2026-12-05）：has=有字幕 / none=没字幕
+    # 口径（用户确认）：
+    #   外挂字幕 = has_subtitle=1（同目录 .srt/.ass/.vtt）
+    #   内置字幕 = **文件名带 -C**（含 -C-LTX / -CH / -CN / -UC / 中字/中文 标记）
+    # 🔴 不能用 is_chinese 列：该列会被刮削元数据写入（实测 MEYD-479-LTX.mp4 无 -C
+    #    却 is_chinese=1），按用户口径必须以文件名为准。
+    if subtitle_state in ("has", "none") and hasattr(MovieModel, "has_subtitle") and module == "jav":
+        from app.services.subtitle_rules import jav_inner_subtitle_codes
+
+        inner_codes = jav_inner_subtitle_codes()
+        ext = func.coalesce(MovieModel.has_subtitle, 0) == 1
+        if subtitle_state == "has":
+            query = query.where(
+                or_(ext, MovieModel.code.in_(inner_codes)) if inner_codes else ext
+            )
+        else:  # none：既无外挂，文件名也没有 -C
+            query = query.where(~ext)
+            if inner_codes:
+                query = query.where(~MovieModel.code.in_(inner_codes))
 
     # 计算总数
     count_query = select(func.count()).select_from(query.subquery())

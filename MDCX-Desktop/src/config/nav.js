@@ -47,6 +47,8 @@ export const NAV = [
       // 各模块下加「演员库」兄弟入口，与影片库并列；anime 无独立演员库故跳过。
       { key: 'jav-actors',        label: 'JAV · 演员库',        emoji: '👤', to: '/jav/actors',        moduleFlag: 'jav',        legacy: ['/jav/actors', '/jav/actors/:id'] },
       { key: 'jav-ltx',           label: 'JAV · LTX 影片库',    emoji: '⭐', to: '/jav/ltx',           moduleFlag: 'jav',        legacy: ['/jav/ltx'] },
+      // 2026-12-11：LTX 演员——只列名下有 LTX 影片的演员，点进去只看 LTX 番号
+      { key: 'jav-ltx-actors',    label: 'JAV · LTX 演员',      emoji: '👤', to: '/jav/ltx-actors',    moduleFlag: 'jav',        legacy: ['/jav/ltx-actors'] },
       { key: 'jav-ltx-gap',       label: 'JAV · LTX 补全',      emoji: '🧩', to: '/jav/ltx-gap',       moduleFlag: 'jav',        legacy: ['/jav/ltx-gap'] },
       { key: 'uncensored', label: 'JAV 无码', emoji: '🔓', to: '/uncensored/movies', countKey: 'movies', moduleFlag: 'uncensored', legacy: ['/uncensored/categories', '/uncensored/series', '/uncensored/actors'] },
       { key: 'uncensored-actors', label: 'JAV无码 · 演员库', emoji: '👤', to: '/uncensored/actors', moduleFlag: 'uncensored', legacy: ['/uncensored/actors', '/uncensored/actors/:id'] },
@@ -357,6 +359,13 @@ export function resolveActiveKey(path, query = {}) {
           (c) => c && !c.divider && c.key === `${seg1}-actors`,
         )
         if (actorChild) return actorChild.key
+      }
+      // 2026-12-11：LTX 演员详情（/jav/ltx-actors/123）高亮「LTX 演员」入口
+      if (seg2 === 'ltx-actors') {
+        const ltxActorChild = (library.children || []).find(
+          (c) => c && !c.divider && c.key === `${seg1}-ltx-actors`,
+        )
+        if (ltxActorChild) return ltxActorChild.key
       }
       if (findChildByKey(library, seg1)) return seg1
     }

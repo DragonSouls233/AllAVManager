@@ -53,6 +53,19 @@
           />
           <span class="muted">部（≥此值归“多作品”，其余归“素人”）</span>
         </div>
+        <div class="threshold">
+          <span class="muted">身高</span>
+          <el-select v-model="heightBand" size="small" clearable placeholder="全部身高"
+            style="width: 140px" @change="onFilterChange">
+            <el-option label="140-155cm" value="140_155" />
+            <el-option label="156-159cm" value="156_159" />
+            <el-option label="160-165cm" value="160_165" />
+            <el-option label="166-169cm" value="166_169" />
+            <el-option label="170-175cm" value="170_175" />
+            <el-option label="176-180cm" value="176_180" />
+            <el-option label="未知身高" value="unknown" />
+          </el-select>
+        </div>
       </div>
 
       <div class="actors-grid" v-loading="loading">
@@ -68,7 +81,7 @@
         <div class="actor-info">
           <div class="actor-name">{{ actor.name }}</div>
           <div class="actor-name-jp" v-if="actor.name_jp">{{ actor.name_jp }}</div>
-          <div class="actor-movies" v-if="actor.movie_count">{{ actor.movie_count }} 部作品</div>
+          <div class="actor-movies" v-if="actor.movie_count">{{ actor.movie_count }} 部作品<span v-if="actor.height"> · {{ actor.height }}cm</span></div>
           <!-- 合并标记：显示该演员合并进来的旧名 -->
           <el-tooltip
             v-if="mergedOf(actor).length"
@@ -166,7 +179,7 @@
     <el-dialog v-model="profileVisible" title="演员资料补充刮削" width="560px">
       <el-alert type="info" :closable="false" show-icon class="avatar-tip">
         <template #title>
-          从 AV联盟 → DMM → JavWiki → 维基百科等源补充演员资料（生日/身高/三围/罩杯/出道/社交等），仅补空缺字段，自动跳过资料已完整的演员
+          从 AV联盟 → 维基百科（日/中）→ Wikidata → 头像库 补充演员资料（生日/身高/三围/罩杯/出道/社交等），仅补空缺字段，自动跳过资料已完整的演员
         </template>
       </el-alert>
       <el-form label-width="100px" class="avatar-form">
@@ -310,6 +323,7 @@ const total = ref(0)
 // 作品数分类：默认显示多作品(>=阈值)演员，素人/单作品单独一页，阈值可配
 const movieCountFilter = ref('multi')
 const minMoviesForFilter = ref(2)
+const heightBand = ref('')
 
 // 路由模块检测：演员列表端点(_build_actor_response)不返回 module_type，
 // 必须从路由推断模块，才能拼出正确的模块隔离头像端点(与后端 avatars/{module}/ 对齐)
@@ -340,7 +354,8 @@ const loadActors = async () => {
       page_size: pageSize.value,
       search: keyword.value || undefined,
       movie_count_filter: movieCountFilter.value,
-      min_movies: minMoviesForFilter.value
+      min_movies: minMoviesForFilter.value,
+      height_band: heightBand.value || undefined
     }
     const res = await getActors(params)
     // 解码 HTML 实体（修复数据中含 < > & 等特殊字符导致渲染异常）

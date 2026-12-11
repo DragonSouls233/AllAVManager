@@ -28,6 +28,11 @@
 
     <!-- 作品数分类 Tab -->
     <div class="filter-bar">
+      <!-- 2026-12-11：全部 / 仅 LTX 切换——只看名下有 LTX 高清无码影片的演员 -->
+      <el-radio-group v-model="ltxScope" @change="onScopeChange">
+        <el-radio-button label="all">全部演员</el-radio-button>
+        <el-radio-button label="ltx">仅 LTX</el-radio-button>
+      </el-radio-group>
       <el-radio-group v-model="movieCountFilter" @change="onFilterChange">
         <el-radio-button label="multi">多作品（默认页）</el-radio-button>
         <el-radio-button label="single">素人 / 单作品</el-radio-button>
@@ -39,6 +44,19 @@
           size="small" controls-position="right" @change="onFilterChange" />
         <span class="muted">部（≥此值归“多作品”，其余归“素人”）</span>
       </div>
+      <div class="threshold">
+        <span class="muted">身高</span>
+        <el-select v-model="heightBand" size="small" clearable placeholder="全部身高"
+          style="width: 140px" @change="onFilterChange">
+          <el-option label="140-155cm" value="140_155" />
+          <el-option label="156-159cm" value="156_159" />
+          <el-option label="160-165cm" value="160_165" />
+          <el-option label="166-169cm" value="166_169" />
+          <el-option label="170-175cm" value="170_175" />
+          <el-option label="176-180cm" value="176_180" />
+          <el-option label="未知身高" value="unknown" />
+        </el-select>
+      </div>
     </div>
 
     <div class="actors-grid" v-loading="loading">
@@ -48,7 +66,16 @@
         </div>
         <div class="actor-info">
           <div class="actor-name">{{ actor.name }}</div>
-          <div class="actor-movies">{{ actor.movie_count }} 部作品</div>
+          <div class="actor-movies">
+            {{ scopeCount(actor) }} 部{{ ltxScope === 'ltx' ? ' LTX' : '作品' }}<span v-if="actor.height"> · {{ actor.height }}cm</span>
+          </div>
+          <!-- LTX 角标：全部模式下也能一眼看出这位有几部高清无码 -->
+          <el-tag
+            v-if="ltxScope === 'all' && actor.ltx_count"
+            size="small" type="warning" effect="plain" class="ltx-tag"
+          >
+            LTX {{ actor.ltx_count }}
+          </el-tag>
           <!-- 合并标记：显示这个演员合并进来的旧名，鼠标悬停看全部 -->
           <el-tooltip
             v-if="mergedOf(actor).length"
@@ -141,7 +168,7 @@
     <el-dialog v-model="profileVisible" title="演员资料补充刮削" width="560px">
       <el-alert type="info" :closable="false" show-icon class="tip">
         <template #title>
-          从 AV联盟 → DMM → JavWiki → 维基百科等源补充演员资料（生日/身高/三围/罩杯/出道/社交等），仅补空缺字段，自动跳过资料已完整的演员
+          从 AV联盟 → 维基百科（日/中）→ Wikidata → 头像库 补充演员资料（生日/身高/三围/罩杯/出道/社交等），仅补空缺字段，自动跳过资料已完整的演员
         </template>
       </el-alert>
       <el-form label-width="100px" class="dialog-form">
@@ -232,6 +259,18 @@ const total = ref(0)
 // 作品数分类
 const movieCountFilter = ref('multi')
 const minMoviesForFilter = ref(2)
+const heightBand = ref('')
+// 2026-12-11：全部 / 仅 LTX —— 只看名下有 LTX（is_hd_uncensored=1）影片的演员
+const ltxScope = ref('all')
+
+const scopeCount = (actor) => (ltxScope.value === 'ltx'
+  ? (actor.ltx_count || 0)
+  : (actor.movie_count || 0))
+
+function onScopeChange() {
+  page.value = 1
+  loadActors()
+}
 
 // 合并来源：后端 merged_from 优先，旧版只有 alias 时本地解析（需剔除主名自身）
 const recalcing = ref(false)
@@ -266,6 +305,8 @@ async function loadActors() {
       search: keyword.value || undefined,
       movie_count_filter: movieCountFilter.value,
       min_movies: minMoviesForFilter.value,
+      height_band: heightBand.value || undefined,
+      ltx_only: ltxScope.value === 'ltx' ? true : undefined,
       page: page.value,
       page_size: pageSize.value,
     })
@@ -551,6 +592,7 @@ onMounted(loadActors)
 .actor-card:hover .actor-avatar img { transform: scale(1.05); }
 .actor-name { font-size: 14px; font-weight: 600; color: var(--text-primary); }
 .actor-movies { font-size: 12px; color: #999; }
+.ltx-tag { margin-top: 4px; }
 .pagination-wrap { margin-top: 20px; display: flex; justify-content: center; }
 .tip { margin-bottom: 4px; }
 .dialog-form { margin-top: 12px; }

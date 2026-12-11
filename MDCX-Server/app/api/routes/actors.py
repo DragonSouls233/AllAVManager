@@ -236,6 +236,9 @@ class ActorDetailResponse(BaseModel):
     """演员详情响应"""
     actor: ActorResponse
     movie_count: int
+    #: 2026-12-11：名下 LTX（is_hd_uncensored=1）影片数。
+    #: 前端据此决定是否显示「全部 / 仅 LTX」切换，并给资料卡加一条 LTX 读数。
+    ltx_movie_count: int = 0
     recent_movies: list[ActorMovieResponse]
 
 
@@ -257,6 +260,10 @@ class BatchActorProfileScrapeRequest(BaseModel):
         description="刮削来源: dmm_actress/javwiki/avopen/avwikidb/wikidata/wikipedia/gfriends"
     )
     include_avatar: bool = Query(True, description="是否包含头像刮削")
+    # 2026-12-07：忽略台账冷却，重新抓「之前抓过但没补到」的人。
+    # 场景：新增了数据源（如维基 infobox 身高）后，冷却期内的演员其实还能补到，
+    #       但台账会把它们跳过；这里给一个显式重跑开关。
+    ignore_cooldown: bool = Query(False, description="True=忽略冷却期，重抓已抓过的人")
 
 
 class BatchActorProfileScrapeResponse(BaseModel):
@@ -283,6 +290,7 @@ async def list_actors(
     max_age: Optional[int] = Query(None, description="最大年龄"),
     min_height: Optional[int] = Query(None, description="最小身高"),
     max_height: Optional[int] = Query(None, description="最大身高"),
+    height_band: Optional[str] = Query(None, description="身高分档: 140_155/156_159/160_165/166_169/170_175/176_180/unknown"),
     birthplace: Optional[str] = Query(None, description="出生地"),
     has_avatar: Optional[bool] = Query(None, description="是否有头像"),
     module: str = Query("jav", description="模块名：jav/fc2/uncensored/chinese/western/pornhub"),
@@ -326,6 +334,24 @@ async def list_actors(
             query = query.where(actor_cls.height >= min_height)
         if max_height is not None:
             query = query.where(actor_cls.height <= max_height)
+        # 身高分档（与 /jav/actors 同口径）。height 列是 String，空串/NULL/非数字归 unknown。
+        if height_band:
+            from sqlalchemy import Integer
+            _BANDS = {
+                "140_155": (140, 155), "156_159": (156, 159),
+                "160_165": (160, 165), "166_169": (166, 169),
+                "170_175": (170, 175), "176_180": (176, 180),
+            }
+            if height_band == "unknown":
+                query = query.where(
+                    or_(actor_cls.height.is_(None), actor_cls.height == "", actor_cls.height == "0")
+                )
+            elif height_band in _BANDS:
+                lo, hi = _BANDS[height_band]
+                query = query.where(
+                    actor_cls.height.cast(Integer) >= lo,
+                    actor_cls.height.cast(Integer) <= hi,
+                )
         if birthplace:
             query = query.where(actor_cls.birthplace.contains(birthplace))
         if has_avatar is True:
@@ -557,17 +583,78 @@ async def scrape_actor_profile(
             raise HTTPException(status_code=404, detail="演员不存在")
 
         scraped = await _scrape_javdb_actor_profile(actor)
+        scrape_source = "javdb"
+        profile_found = None
+
+        # 🔴 2026-12-04：单条「补充资料」原先只查 JavDB，JavDB 无该演员页时直接
+        # 返回 not_found ⇒ 前端提示「未找到资料」，即使 AV联盟/其他源能抓到完整
+        # 三围/身高/生日也永远补不进来。改为 JavDB 无结果时兜底统一多源刮削器
+        # （avleague 为第一来源），字段只填空不覆盖，与批量端点策略一致。
+        if not scraped:
+            try:
+                from app.scraper.actor_profile_scrapers import get_actor_profile_scraper
+                prof = await get_actor_profile_scraper().get_profile(
+                    actor.name, getattr(actor, "name_jp", None)
+                )
+                if prof and getattr(prof, "name", None):
+                    profile_found = prof
+                    field_mapping = {
+                        "birth_date": "birth_date", "age": "age",
+                        "height": "height", "bust": "bust", "waist": "waist",
+                        "hip": "hip", "cup": "cup", "birthplace": "birthplace",
+                        "name_jp": "name_jp", "hobby": "hobby", "intro": "intro",
+                        "zodiac": "zodiac", "debut_year": "debut_year",
+                    }
+                    for pf, af in field_mapping.items():
+                        value = getattr(prof, pf, None)
+                        if value and hasattr(actor, af) and not getattr(actor, af, None):
+                            scraped[af] = value
+                    if getattr(prof, "social_links", None) and not getattr(actor, "social_links", None):
+                        scraped["social_links"] = json.dumps(prof.social_links, ensure_ascii=False)
+                    # alias 用合并语义（保留已有，追加来源别名），不直接覆盖
+                    if getattr(prof, "alias", None) and not getattr(actor, "alias", None):
+                        scraped["alias"] = prof.alias
+                    scrape_source = getattr(prof, "source", None) or "multi"
+                    logger.info(f"[{module}] 演员 {actor.name} JavDB 无结果，多源兜底来源={scrape_source}")
+            except Exception as e:
+                logger.debug(f"[{module}] 演员 {actor.name} 多源兜底失败: {type(e).__name__}: {e}")
 
         if not scraped:
+            # 🔴 2026-12-04：区分「源里根本没有」与「源里有但字段已满」。
+            # 原先两者都返回 not_found，前端提示「未找到资料」，而实际上演员资料
+            # 早已补全（例：三上悠亜 生日/三围/星座/出道/社交/头像齐全），
+            # 用户点「补充资料」看到这句会以为功能失效。
+            if profile_found is not None:
+                return ActorScrapeResult(
+                    status="no_update",
+                    message=f"资料已完整，无需补充（来源 {scrape_source}）",
+                    scraped_fields={},
+                )
             return ActorScrapeResult(
                 status="not_found",
-                message="未在 JavDB 找到该演员的资料页面",
+                message="未在 JavDB / AV联盟等来源找到该演员的资料页面",
                 scraped_fields={},
             )
 
+        # 只填空，不覆盖人工/此前已写入的值（与批量刮削一致）
+        applied: dict = {}
         for field, value in scraped.items():
-            if hasattr(actor, field):
-                setattr(actor, field, value)
+            if not hasattr(actor, field):
+                continue
+            if field == "social_links" and isinstance(value, str):
+                if getattr(actor, "social_links", None):
+                    continue
+            elif getattr(actor, field, None):
+                continue
+            setattr(actor, field, value)
+            applied[field] = value
+
+        if not applied:
+            return ActorScrapeResult(
+                status="no_update",
+                message="资料已完整，无需补充",
+                scraped_fields={},
+            )
 
         await sess.commit()
         await sess.refresh(actor)
@@ -576,8 +663,8 @@ async def scrape_actor_profile(
         actor_resp = _build_actor_response(actor)
         return ActorScrapeResult(
             status="ok",
-            message=f"成功抓取 {len(scraped)} 个字段",
-            scraped_fields=scraped,
+            message=f"成功从 {scrape_source} 补充 {len(applied)} 个字段",
+            scraped_fields=applied,
             actor=actor_resp.model_dump(),
         )
 
@@ -610,9 +697,13 @@ async def get_actor(
         # 最近作品同样按「同番号只留一条」去重后再取 10 条
         recent_q = select(movie_cls).where(cond)
         result = await sess.execute(recent_q)
-        recent_movies = sort_actor_movies(
-            dedupe_movies_by_code(result.scalars().all())
-        )[:10]
+        all_recent = result.scalars().all()
+        # 2026-12-11：LTX 影片数（先按番号去重，同番号同时存在 LTX / 普通版时只算一条）
+        deduped_recent = dedupe_movies_by_code(all_recent)
+        ltx_movie_count = sum(
+            1 for m in deduped_recent if getattr(m, "is_hd_uncensored", None)
+        )
+        recent_movies = sort_actor_movies(deduped_recent)[:10]
 
         movie_resps = []
         for m in recent_movies:
@@ -624,7 +715,12 @@ async def get_actor(
             ))
 
         actor_resp = _build_actor_response(actor, movie_count)
-        return ActorDetailResponse(actor=actor_resp, movie_count=movie_count, recent_movies=movie_resps)
+        return ActorDetailResponse(
+            actor=actor_resp,
+            movie_count=movie_count,
+            ltx_movie_count=int(ltx_movie_count or 0),
+            recent_movies=movie_resps,
+        )
 
 
 @router.get("/{actor_id}/costars")
@@ -695,6 +791,7 @@ async def get_actor_movies(
     page_size: int = Query(20, ge=1, le=200),
     module: str = Query("jav", description="模块名：jav/fc2/uncensored/chinese/western/pornhub"),
     starring_first: bool = Query(False, description="可选：把主演片集中排前（默认关闭，按日期统一排序）"),
+    ltx_only: bool = Query(False, description="仅返回 LTX（is_hd_uncensored=1）影片，2026-12-11"),
 ):
     """获取演员作品列表
 
@@ -753,6 +850,11 @@ async def get_actor_movies(
         # 🔴 2026-12-03：同番号多版本只留一条（LTX > -UC > -C > -U/无后缀），
         #    去重后统一按日期混排；共演只靠 is_starring 徽标区分。
         all_movies = dedupe_movies_by_code(all_movies)
+        # 2026-12-11：LTX 口径 —— ltx_total 用于详情页「全部 / 仅 LTX」切换的计数，
+        #    只统计名下确实有 LTX 版本的番号；ltx_only 时列表只保留这些。
+        ltx_total = sum(1 for m in all_movies if getattr(m, "is_hd_uncensored", None))
+        if ltx_only:
+            all_movies = [m for m in all_movies if getattr(m, "is_hd_uncensored", None)]
         all_movies = sort_actor_movies(
             all_movies,
             starring_first=starring_first and starring_cond is not None,
@@ -780,6 +882,8 @@ async def get_actor_movies(
             "actor_name": actor.name,
             "merged_from": merged_from_names(actor),
             "total": total,
+            "ltx_total": int(ltx_total or 0),
+            "ltx_only": bool(ltx_only),
             "starring_total": int(starring_total),
             "co_star_total": total - int(starring_total),
             "items": movie_items,
@@ -1248,10 +1352,32 @@ async def batch_scrape_actor_profiles(
                     missing_cols.append(func.coalesce(getattr(actor_cls, _f), "") == "")
             if missing_cols:
                 query = query.where(or_(*missing_cols))
-            query = query.limit(body.limit)
+            # 🔴 2026-12-04：多取 10 倍窗口，交给台账过滤冷却中的演员后再截断。
+            # 原来直接 limit(N)：候选池里「怎么抓都补不齐」的人（AV联盟无条目）
+            # 永远排最前，导致每轮都是同一批 50 人、新演员一个轮不到。
+            query = query.limit(max(body.limit * 10, 200))
 
         result = await sess.execute(query)
         actors_data = result.fetchall()
+
+        if not body.actor_ids and actors_data:
+            from app.services.actor_scrape_ledger import is_cooling, last_attempt
+
+            if body.ignore_cooldown:
+                # 忽略冷却：保持候选查询的「作品数降序」顺序不动。
+                # 🔴 2026-12-07：之前这里按 last_attempt 升序，结果挑中的全是
+                #    从没抓过的冷门演员（没维基条目、JavBus 也没写身高）⇒ 45 分钟零增量。
+                #    重抓的意义在于「名人补数据源」，必须按作品数从高到低来。
+                logger.info(f"[{module}] 忽略台账冷却，按作品数降序重抓 {min(len(actors_data), body.limit)} 人")
+            else:
+                ready = [r for r in actors_data if not is_cooling(module, r[0].id)]
+                # 从未抓过（0）排最前，其次按上次抓取时间升序 —— 保证轮转
+                ready.sort(key=lambda r: last_attempt(module, r[0].id))
+                skipped = len(actors_data) - len(ready)
+                if skipped:
+                    logger.info(f"[{module}] 台账跳过冷却中的演员 {skipped} 人")
+                actors_data = ready
+            actors_data = actors_data[: body.limit]
 
     total = len(actors_data)
     job_id = f"profile_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
@@ -1375,7 +1501,30 @@ async def batch_scrape_actor_profiles(
                 result_item["error"] = str(e)
 
             results.append(result_item)
-            await asyncio.sleep(0.5)
+            # 台账：本轮抓过就进冷却期，避免下轮又从头抓同一批人。
+            #   success/no_update → 按配置（新增字段 30 天 / 零新增 90 天）
+            #   not_found        → 7 天（源站哪天补了条目还能再试）
+            #   error            → 不记（网络/限速抖动，下轮应当重试）
+            try:
+                from app.services.actor_scrape_ledger import mark as _ledger_mark
+
+                _st = result_item.get("status")
+                if _st in ("success", "no_update"):
+                    _ledger_mark(module, row_actor.id, len(result_item.get("scraped_fields") or {}))
+                elif _st == "not_found":
+                    # 🔴 2026-12-04：若 avleague 正处于被封/熔断状态，这个 not_found 是
+                    #    我方原因（源头不可用），不能记 7 天冷却 —— 否则一次 IP 封禁
+                    #    会把整批演员冻住一周。
+                    from app.scraper.actor_profile_scrapers import SOURCE_BREAKER
+
+                    if not SOURCE_BREAKER.should_skip("avleague"):
+                        _ledger_mark(module, row_actor.id, 0, days=7)
+            except Exception as _e:
+                logger.debug(f"台账记录失败 {row_actor.id}: {_e}")
+
+            # 2026-12-04：每人之间留 2 秒间隔。AV联盟 搜索接口高频即 429（实测连续
+            # 17 人后整轮被限速停滞），逐人节流比事后退避代价低得多。
+            await asyncio.sleep(2.0)
 
         logger.info(f"[{module}] 批量演员资料刮削完成: 成功 {success}, 失败 {failed}, job={job_id}")
         _cache.invalidate("actors:")
