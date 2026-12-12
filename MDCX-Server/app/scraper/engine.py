@@ -482,7 +482,42 @@ class ScraperEngine:
         except Exception as e:
             logger.error(f"刮削 {number} 失败: {e}")
             return []
-        return [r for r in results if isinstance(r, ScrapeResult)]
+
+        # 🔴 2026-12-12 P2：gather(return_exceptions=True) 会吞掉爬虫抛出的异常，
+        # 此前只留 ScrapeResult ⇒ 排查时「源没数据」还是「源崩了」完全看不出来。
+        # 这里只补日志与失败观测，不改变「保留已完成源结果」的行为
+        # （ref141-javinizer-go 2cf3430：某源超时不能丢掉别的源已拿到的结果）。
+        for c, item in zip(crawlers, results):
+            if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
+                logger.warning(
+                    "爬虫 %s 刮削 %s 异常 [%s]: %s（其余源结果照常保留）",
+                    getattr(c, "name", type(c).__name__), number,
+                    type(item).__name__, str(item)[:120],
+                )
+        valid = [r for r in results if isinstance(r, ScrapeResult)]
+
+        # 🔴 2026-12-12 P1（ref141-javinizer-go ca9735a 等）：番号错配通用校验。
+        # 站点可能把请求番号归一成另一部作品却仍声明精确匹配（实测 libredmm
+        # 把 SSIS-001-4K → SSIS-014）。在合并前丢弃这类结果，避免错片数据落库。
+        # 逃生阀：is_exact_match=False 的模糊源放行（它们本就靠置信度决策）；
+        # 非 JAV 番号形态（中文/PH/欧美/FC2）由专属模块校验，此处不干预。
+        if valid:
+            try:
+                from app.scraper.number import scraped_code_matches
+
+                kept = []
+                for r in valid:
+                    if getattr(r, "is_exact_match", True) and not scraped_code_matches(number, r.code):
+                        logger.warning(
+                            "丢弃番号错配结果: 请求=%s 源=%s 返回code=%s 标题=%s",
+                            number, r.source, r.code, str(r.title)[:60],
+                        )
+                        continue
+                    kept.append(r)
+                valid = kept
+            except Exception as e:  # noqa: BLE001
+                logger.debug("番号错配校验异常，放行原结果: %s", e)
+        return valid
 
     @staticmethod
     def _is_complete(result) -> bool:

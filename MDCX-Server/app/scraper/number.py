@@ -2269,3 +2269,56 @@ def extract_number_from_path(
         parent = os.path.dirname(parent)
 
     return result
+
+
+# ── 番号错配通用校验（2026-12-12 P1，ref141-javinizer-go ca9735a 等一组 fix）──
+_JAV_CODE_SHAPE_RE = re.compile(r"^[A-Z]{2,6}-?\d{2,6}$", re.IGNORECASE)
+
+
+def scraped_code_matches(expected: str, scraped: str) -> bool:
+    """判断爬虫返回番号是否与请求番号一致（防「返回另一部作品」）。
+
+    🔴 2026-12-12（ref141-javinizer-go ca9735a/0aa9019、ref43 libredmm 实测）：
+      多个站点会把请求番号归一到**另一部作品**（libredmm 把 SSIS-001-4K 归一成
+      SSIS-014；AVEntertainment/DLgetchu 同理）。若源声明了精确匹配却返回不同番号，
+      合并时会把错片的标题/演员/封面写进目标文件。
+
+    设计原则（避免误杀，务必保留）：
+      1. 只在**两边都是标准 JAV 番号形态**（`ABC-123`）时才判定，中文/PH/欧美/FC2
+         番号形态不同 ⇒ 一律返回 True 放行，交给各自模块的专属校验。
+      2. 归一化口径复用 `normalize_number()`（含前导零：`SONE-00035`→`SONE-035`）
+         与 `split_code_and_part()`（剥掉 `-CD1`/`part2` 分卷尾巴）。
+      3. 容忍字母版本后缀 `-C`/`-UC`/`C`（同一作品的中文/破解版）。
+      4. 请求或返回任一为空/非 JAV 形态 ⇒ 无法可靠判定 ⇒ 放行。
+
+    Args:
+        expected: 本轮请求的番号
+        scraped: 爬虫返回结果的 code
+
+    Returns:
+        True=一致或无法判定（放行）；False=明确是另一部作品（应丢弃该结果）
+    """
+    if not expected or not scraped:
+        return True
+    exp_up = str(expected).strip().upper()
+    got_up = str(scraped).strip().upper()
+    req_base, _ = split_code_and_part(exp_up)
+    got_base, _ = split_code_and_part(got_up)
+    # split_code_and_part 对部分无横线写法（如 SSIS014）返回 None，
+    # 回退到原串继续判定，避免错片因「拆不出」而被放行。
+    req_base = req_base or exp_up
+    got_base = got_base or got_up
+    # 只对标准 JAV 番号形态启用；其它形态（中文/PH/FC2/纯数字等）不在此管
+    if not _JAV_CODE_SHAPE_RE.match(req_base) or not _JAV_CODE_SHAPE_RE.match(got_base):
+        return True
+    req_norm = _normalize_padded_catalog_number(normalize_number(req_base).replace("-", ""))
+    got_norm = _normalize_padded_catalog_number(normalize_number(got_base).replace("-", ""))
+    if req_norm == got_norm:
+        return True
+    # 容忍纯字母版本后缀（C/UC/U）：SSIS001C 对 SSIS001
+    if req_norm.startswith(got_norm) and re.fullmatch(r"[A-Z]{1,3}", req_norm[len(got_norm):]):
+        return True
+    if got_norm.startswith(req_norm) and re.fullmatch(r"[A-Z]{1,3}", got_norm[len(req_norm):]):
+        return True
+    # 走到这里 = 数字主体不同 ⇒ 明确是另一部作品
+    return False
