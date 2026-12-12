@@ -22,6 +22,7 @@ from urllib.parse import quote
 from app.config.manager import get_config
 from app.utils.logger import get_logger
 from app.utils.http_client import get_http_client
+from app.utils.wiki_rate_limiter import wiki_json
 
 from app.scraper.actor_profile_scrapers import BaseActorProfileScraper, ActorProfile
 
@@ -206,7 +207,7 @@ async def fetch_wikipedia_intro_and_tags(
                 f"&list=search&srsearch={quote(query_name)}&srlimit=5&format=json"
             )
             headers = {"User-Agent": USER_AGENT}
-            search_data = await client.get_json(search_url, headers=headers)
+            search_data = await wiki_json(client, search_url, headers=headers)
             results = search_data.get("query", {}).get("search", [])
             if not results:
                 continue
@@ -233,7 +234,7 @@ async def fetch_wikipedia_intro_and_tags(
 
             # 2) 摘要（rest_v1）
             summary_url = WIKIPEDIA_API.format(lang=lang, title=quote(title))
-            summary_data = await client.get_json(summary_url, headers=headers)
+            summary_data = await wiki_json(client, summary_url, headers=headers)
             extract = summary_data.get("extract")
             # 标题不一致时必须是「人物条目」才采信（厂商页/游戏条目会提到姓名）
             if extract and not names_match(query_name, title):
@@ -249,7 +250,7 @@ async def fetch_wikipedia_intro_and_tags(
                     f"{WIKIPEDIA_SEARCH.format(lang=lang)}?action=parse"
                     f"&page={quote(title)}&prop=wikitext&format=json&formatversion=2"
                 )
-                wt_data = await client.get_json(wt_url, headers=headers)
+                wt_data = await wiki_json(client, wt_url, headers=headers)
                 wikitext = wt_data.get("parse", {}).get("wikitext")
                 if wikitext:
                     tags = extract_honor_tags(wikitext)
@@ -315,7 +316,7 @@ class WikidataScraper(BaseActorProfileScraper):
                     f"{WIKIDATA_API}?action=wbsearchentities&search={quote(name)}"
                     f"&language={lang}&uselang={lang}&limit=10&format=json"
                 )
-                data = await client.get_json(url, headers=headers)
+                data = await wiki_json(client, url, headers=headers)
             except Exception as e:
                 logger.debug(f"Wikidata 检索失败 {name}@{lang}: {e}")
                 continue
@@ -364,7 +365,7 @@ class WikidataScraper(BaseActorProfileScraper):
             url = f"{WIKIDATA_API}?action=wbgetentities&ids={qid}&format=json&languages=zh|ja|en&props=labels|aliases|claims|descriptions"
             headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 
-            data = await client.get_json(url, headers=headers)
+            data = await wiki_json(client, url, headers=headers)
             entities = data.get("entities", {})
             entity = entities.get(qid)
             if not entity:
@@ -464,7 +465,7 @@ class WikidataScraper(BaseActorProfileScraper):
             # 查询该实体的标签
             url = f"{WIKIDATA_API}?action=wbgetentities&ids={qid}&format=json&languages=zh|ja|en&props=labels"
             headers = {"User-Agent": USER_AGENT}
-            data = await client.get_json(url, headers=headers)
+            data = await wiki_json(client, url, headers=headers)
             entity = data.get("entities", {}).get(qid, {})
             labels = entity.get("labels", {})
             return labels.get("zh", {}).get("value") or labels.get("ja", {}).get("value") or labels.get("en", {}).get("value")
@@ -535,7 +536,7 @@ class WikidataScraper(BaseActorProfileScraper):
                 # 先搜索精确匹配的页面标题
                 search_url = f"{WIKIPEDIA_SEARCH.format(lang=lang)}?action=query&list=search&srsearch={quote(query_name)}&srlimit=1&format=json"
                 headers = {"User-Agent": USER_AGENT}
-                search_data = await client.get_json(search_url, headers=headers)
+                search_data = await wiki_json(client, search_url, headers=headers)
                 search_results = search_data.get("query", {}).get("search", [])
                 if not search_results:
                     continue
@@ -545,7 +546,7 @@ class WikidataScraper(BaseActorProfileScraper):
 
                 # 获取摘要
                 summary_url = WIKIPEDIA_API.format(lang=lang, title=quote(title))
-                summary_data = await client.get_json(summary_url, headers=headers)
+                summary_data = await wiki_json(client, summary_url, headers=headers)
                 extract = summary_data.get("extract")
                 if extract:
                     # 截断到 500 字符
@@ -589,7 +590,7 @@ class WikipediaScraper(BaseActorProfileScraper):
         for lang in ("ja", "zh", "en"):
             try:
                 url = f"{WIKIPEDIA_SEARCH.format(lang=lang)}?action=query&list=search&srsearch={quote(name)}&srlimit=5&format=json"
-                data = await client.get_json(url, headers=headers)
+                data = await wiki_json(client, url, headers=headers)
                 results = data.get("query", {}).get("search", [])
                 # 🔴 必须校验标题：搜索结果第一条往往是同名动漫/游戏/厂商条目。
                 # 🔴 2026-12-07 修正顺序：**先全文找精确同名，再退回"正文提及"**。
@@ -642,7 +643,7 @@ class WikipediaScraper(BaseActorProfileScraper):
         try:
             # 获取摘要
             summary_url = WIKIPEDIA_API.format(lang=lang, title=quote(title))
-            data = await client.get_json(summary_url, headers=headers)
+            data = await wiki_json(client, summary_url, headers=headers)
 
             extract = data.get("extract")
             if not extract:
@@ -681,7 +682,7 @@ class WikipediaScraper(BaseActorProfileScraper):
                         f"{WIKIPEDIA_SEARCH.format(lang=lang)}?action=parse"
                         f"&page={quote(title)}&prop=wikitext&format=json&formatversion=2"
                     )
-                    wt_data = await client.get_json(wt_url, headers=headers)
+                    wt_data = await wiki_json(client, wt_url, headers=headers)
                     wikitext = (wt_data.get("parse") or {}).get("wikitext") or ""
                     height, bust, waist, hip, cup = _extract_infobox_measurements(wikitext)
                 except Exception as e:

@@ -21,6 +21,7 @@ from typing import Optional
 from urllib.parse import quote
 
 from app.utils.http_client import AsyncHttpClient
+from app.utils.wiki_rate_limiter import wiki_json
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ async def _fetch_members(client: AsyncHttpClient, limit: int, continue_token: Op
     if continue_token:
         params.append("cmcontinue=" + quote(continue_token))
     url = f"{WIKIPEDIA_API}?{'&'.join(params)}"
-    data = await client.get_json(url, headers={"User-Agent": USER_AGENT})
+    data = await wiki_json(client, url, headers={"User-Agent": USER_AGENT})
 
     members = data.get("query", {}).get("categorymembers", [])
     next_token = data.get("continue", {}).get("cmcontinue")
@@ -84,7 +85,7 @@ async def _fetch_thumbnails(client: AsyncHttpClient, titles: list) -> dict:
             "format=json",
         ]
         url = f"{WIKIPEDIA_API}?{'&'.join(params)}"
-        data = await client.get_json(url, headers={"User-Agent": USER_AGENT})
+        data = await wiki_json(client, url, headers={"User-Agent": USER_AGENT})
         pages = data.get("query", {}).get("pages", {})
         for pid, pg in pages.items():
             try:

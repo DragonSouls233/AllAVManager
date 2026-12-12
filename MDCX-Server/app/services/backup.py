@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+from app.utils.scheduler_factory import make_scheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.config.manager import get_config, get_config_manager
@@ -408,7 +410,7 @@ class BackupService:
         if self._scheduler:
             self.stop_scheduled()
 
-        self._scheduler = AsyncIOScheduler()
+        self._scheduler = make_scheduler()
 
         # 解析时间
         try:

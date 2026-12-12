@@ -10,6 +10,7 @@ from typing import Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from app.utils.scheduler_factory import make_scheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.tasks.queue import TaskQueue, TaskType, TaskPriority
@@ -26,7 +27,7 @@ class ScheduledTaskManager:
     
     def __init__(self):
         """初始化"""
-        self.scheduler = AsyncIOScheduler()
+        self.scheduler = make_scheduler()
         self.queue = TaskQueue()
         self._started = False
     

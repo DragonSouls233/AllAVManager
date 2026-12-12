@@ -510,12 +510,12 @@ async def _lifespan_impl(app: FastAPI):
 
     # 启动自动整理定时任务（v4.1 B1：每小时检查一次已观看视频并按规则移动）
     try:
-        from apscheduler.schedulers.asyncio import AsyncIOScheduler
         from apscheduler.triggers.interval import IntervalTrigger
         from app.services.file_organize import auto_organize_watched
         from app.utils.module_helper import get_module_session
+        from app.utils.scheduler_factory import make_scheduler
 
-        _auto_organize_scheduler = AsyncIOScheduler()
+        _auto_organize_scheduler = make_scheduler()
 
         async def _auto_organize_job():
             """定时执行自动整理检查（jav 模块库）

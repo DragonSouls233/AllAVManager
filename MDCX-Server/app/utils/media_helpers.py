@@ -697,22 +697,44 @@ async def download_image_to_local(
         # purpose="download" 让指纹层走 asset/download 分支（与图片资源指纹一致）。
         from app.utils.http_client import AsyncHttpClient
         async with AsyncHttpClient(timeout=int(timeout)) as client:
-            response = await client.get(
-                url,
-                headers=headers,
-                purpose="download",
-                timeout=int(timeout),
-            )
-            if response.status_code == 200:
-                data = response.content
-                if data:
-                    # JavDB 等 CDN 对 JPEG 做 XOR 混淆（key=data[0]），
-                    # 落盘前解密，否则文件头是乱码、图片无法打开。
-                    # 函数内部无损检测：本身已是 JPEG 时原样返回。
-                    data = maybe_decrypt_javdb_image(data)
+            # 🔴 2026-12-12（ref220 图床变更场景）：防盗链 Referer 策略双向回退。
+            # 有些 CDN 带 Referer 才给图（javbus），有些带外站 Referer 反而 403
+            # （Kin8tengoku 等无码站，已在 _NO_REFERER_HOSTS）。站点换图床后旧策略
+            # 会「封面全 404/403」——这里按初始策略请求，命中 401/403 时反向
+            # 重试一次（有 Referer↔无 Referer），成功即落盘，不引入循环。
+            attempts = [headers]
+            if "Referer" in headers:
+                fallback = dict(headers)
+                fallback.pop("Referer", None)
+                attempts.append(fallback)
+            else:
+                # 初始无 Referer → 403 时补同源 Referer 再试一次
+                fallback = dict(headers)
+                default_ref = _default_referer_for(url)
+                if default_ref and not _is_no_referer_host(url):
+                    fallback["Referer"] = default_ref
+                    attempts.append(fallback)
+
+            last_status = None
+            for attempt_headers in attempts:
+                response = await client.get(
+                    url,
+                    headers=attempt_headers,
+                    purpose="download",
+                    timeout=int(timeout),
+                )
+                if response.status_code == 200 and response.content:
+                    data = maybe_decrypt_javdb_image(response.content)
                     Path(str(local_path)).write_bytes(data)
                     return str(local_path)
-            logger.warning(f"下载远程图片失败 [{url[:60]}]: HTTP {response.status_code}")
+                last_status = response.status_code
+                if response.status_code not in (401, 403):
+                    break  # 404/5xx 等回退无意义，不浪费第二次请求
+                logger.debug(
+                    "图片 HTTP %d，尝试 Referer 反向回退: %s",
+                    response.status_code, url[:80],
+                )
+            logger.warning(f"下载远程图片失败 [{url[:60]}]: HTTP {last_status}")
     except Exception as e:
         logger.warning(f"下载远程图片失败 [{url[:60]}]: {e}")
     return None
