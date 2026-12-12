@@ -83,6 +83,27 @@ _NO_RETRY_STATUS = {401, 403, 404, 405, 410, 451, 471, 521, 522, 523, 524}
 # 401（缺 Token）/404/410/451 与指纹无关，永不轮换。
 _ROTATABLE_NO_RETRY_STATUS = {403, 405, 521, 522, 523, 524}
 
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """判定是否为网络超时异常（curl_cffi / httpx / asyncio 三种来源）。
+
+    🔴 2026-12-12 P2（ref141-javinizer-go f46cb7c「stop retrying scraper requests
+    that timed out」）：engine 外层 wait_for 硬超时 60s，而 http_client 单次
+    timeout=30s × max_retries=3 + sleep ≈ 93s ⇒ 内层第 2/3 次重试必然被外层
+    掐断，纯属浪费网络往返 + 白占 semaphore 名额。超时属瞬时故障，重试同一个
+    不可用出口通常仍超时，故超时后不再重试，交给上层决定换源/换出口。
+    """
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return True
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "timedout" in name:
+        return True
+    # httpx.TimeoutException / curl_cffi.ConnectTimeout|ReadTimeout 都命中上面；
+    # curl_cffi 底层 CurlError 用错误码 28 表示 operation timed out。
+    code = getattr(exc, "code", None)
+    return code == 28
+
+
 # 会话级默认指纹（最现代的 Chrome 136 Windows）
 # 每个请求可通过 impersonate 参数覆盖
 _SESSION_DEFAULT_IMPERSONATE = "chrome136"
@@ -931,6 +952,11 @@ class AsyncHttpClient:
                             f"curl_cffi 不可用（{e}），进程内全部请求将降级到 httpx"
                         )
                         break
+                    # 🔴 2026-12-12：超时不重试（见 _is_timeout_error 注释）——
+                    # 内层重试会被 engine 外层 60s wait_for 掐断，白耗出口名额。
+                    if _is_timeout_error(e):
+                        logger.debug("请求超时，跳过剩余重试（交给上层换源）: %s", url)
+                        break
                     if attempt < self.max_retries - 1:
                         await asyncio.sleep(1.0 * (attempt + 1))
 
@@ -1181,6 +1207,11 @@ class AsyncHttpClient:
                         logger.warning(
                             f"curl_cffi 不可用（{e}），进程内全部请求将降级到 httpx"
                         )
+                        break
+                    # 🔴 2026-12-12：超时不重试（见 _is_timeout_error 注释）——
+                    # 内层重试会被 engine 外层 60s wait_for 掐断，白耗出口名额。
+                    if _is_timeout_error(e):
+                        logger.debug("请求超时，跳过剩余重试（交给上层换源）: %s", url)
                         break
                     if attempt < self.max_retries - 1:
                         await asyncio.sleep(1.0 * (attempt + 1))
