@@ -21,9 +21,12 @@ import uuid
 from hashlib import md5
 from typing import Optional
 
-import httpx
-
-from app.utils.translate import BaseTranslator, TranslateConfig
+from app.utils.translate import (
+    BaseTranslator,
+    TranslateConfig,
+    _new_client,
+    _normalize_api_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +110,9 @@ class BaiduTranslator(BaseTranslator):
 
     def __init__(self, config: TranslateConfig):
         self.config = config
-        # 解析 api_key "app_id|api_key"
-        if not config.api_key or "|" not in config.api_key:
+        # 解析 api_key "app_id|api_key"（先整体归一：去换行/引号/误粘贴前缀）
+        normalized = _normalize_api_key(config.api_key)
+        if "|" not in normalized:
             logger.warning(
                 "Baidu api_key 应为 'app_id|api_key' 格式,当前: %s",
                 "***" if config.api_key else "None",
@@ -116,7 +120,7 @@ class BaiduTranslator(BaseTranslator):
             self.app_id = ""
             self.api_key = ""
         else:
-            parts = config.api_key.split("|", 1)
+            parts = normalized.split("|", 1)
             self.app_id = parts[0]
             self.api_key = parts[1]
         self.target_lang = _get_target_lang(config.target_lang, "baidu")
@@ -156,7 +160,7 @@ class BaiduTranslator(BaseTranslator):
             self._last_access_time = time.perf_counter()
 
             try:
-                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                async with _new_client(timeout=self.timeout) as client:
                     response = await client.post(
                         api_url,
                         data=payload,
@@ -178,7 +182,7 @@ class BaiduTranslator(BaseTranslator):
                     return "\n".join(paragraphs) if paragraphs else None
 
             except Exception as e:
-                logger.error(f"Baidu translate error: {e}")
+                logger.error("Baidu translate error [%s]: %s", type(e).__name__, e)
                 return None
 
     async def translate_batch(self, texts: list[str]) -> list[Optional[str]]:
@@ -215,7 +219,7 @@ class BingTranslator(BaseTranslator):
 
     def __init__(self, config: TranslateConfig):
         self.config = config
-        self.api_key = config.api_key
+        self.api_key = _normalize_api_key(config.api_key)
         self.api_base = (
             config.api_base
             or "https://api.cognitive.microsofttranslator.com"
@@ -276,7 +280,7 @@ class BingTranslator(BaseTranslator):
         body = [{"text": wrapped_text}]
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with _new_client(timeout=self.timeout) as client:
                 response = await client.post(
                     url, params=params, headers=headers, json=body
                 )
@@ -299,7 +303,7 @@ class BingTranslator(BaseTranslator):
                 return None
 
         except Exception as e:
-            logger.error(f"Bing translate error: {e}")
+            logger.error("Bing translate error [%s]: %s", type(e).__name__, e)
             return None
 
     async def translate_batch(self, texts: list[str]) -> list[Optional[str]]:
@@ -327,7 +331,7 @@ class BingTranslator(BaseTranslator):
         body = [{"text": t} for t in wrapped]
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with _new_client(timeout=self.timeout) as client:
                 response = await client.post(
                     url, params=params, headers=headers, json=body
                 )
@@ -344,7 +348,7 @@ class BingTranslator(BaseTranslator):
                 return [None] * len(texts)
 
         except Exception as e:
-            logger.error(f"Bing batch translate error: {e}")
+            logger.error("Bing batch translate error [%s]: %s", type(e).__name__, e)
             return [None] * len(texts)
 
 
@@ -383,7 +387,7 @@ class ClaudeTranslator(BaseTranslator):
 
     def __init__(self, config: TranslateConfig):
         self.config = config
-        self.api_key = config.api_key
+        self.api_key = _normalize_api_key(config.api_key)
         self.api_base = config.api_base or "https://api.anthropic.com"
         # 使用 config.model 或默认模型
         self.model = config.model or self.DEFAULT_MODEL
@@ -416,7 +420,7 @@ class ClaudeTranslator(BaseTranslator):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with _new_client(timeout=self.timeout) as client:
                 response = await client.post(url, headers=headers, json=data)
                 if response.status_code == 200:
                     data = response.json()
@@ -442,7 +446,7 @@ class ClaudeTranslator(BaseTranslator):
                     return None
 
         except Exception as e:
-            logger.error(f"Claude translate error: {e}")
+            logger.error("Claude translate error [%s]: %s", type(e).__name__, e)
             return None
 
     async def translate_batch(self, texts: list[str]) -> list[Optional[str]]:

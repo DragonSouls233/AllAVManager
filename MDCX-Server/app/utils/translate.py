@@ -17,6 +17,46 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
+def _normalize_api_key(value: Optional[str]) -> str:
+    """归一 API Key：去首尾空白/换行/包裹引号，去掉用户误粘贴的 Bearer/前缀。
+
+    🔴 2026-12-12（ref43-Hazard804-mdcx 42c4b40）：粘贴带换行、引号或 Bearer
+    前缀的 Key 直接拼进 ``Authorization`` 头会触发
+    ``LocalProtocolError: Illegal header value``，导致「网络连接失败」假象。
+    配置保存侧与各 Translator 调用侧都要归一，避免二次拼接出 ``Bearer Bearer ...``。
+    """
+    key = str(value or "").strip()
+    # 去掉首尾成对引号
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
+        key = key[1:-1].strip()
+    # 用户连前缀一起粘贴时剥掉（大小写不敏感，保留剩余部分）
+    for prefix in ("Bearer ", "bearer ", "DeepL-Auth-Key ", "x-api-key ", "AppKey "):
+        if key.lower().startswith(prefix.lower()):
+            key = key[len(prefix):].strip()
+            break
+    # 内部换行/制表符一律去掉（合法 Key 不含这些字符）
+    return "".join(ch for ch in key if ch not in "\r\n\t")
+
+
+def _new_client(*, timeout: int):
+    """统一构造翻译用 httpx 客户端。
+
+    🔴 trust_env=False：禁止 httpx 读取系统 HTTP(S)_PROXY / ALL_PROXY / NO_PROXY
+    环境变量（ref43 实测这些残留变量会把翻译请求劫持到不可用地址，表现为
+    「网络连接失败」而抓取一切正常）。代理只按项目唯一口径 get_effective_proxy_url()
+    显式传入 —— 内置 xray 在跑就走它，没跑就直连，不受环境变量摆布。
+    """
+    import httpx
+
+    try:
+        from app.services.proxy_manager import get_effective_proxy_url
+        proxy = get_effective_proxy_url()
+    except Exception as e:  # noqa: BLE001
+        logger.debug("翻译取代理失败，改直连: %s", e)
+        proxy = None
+    return httpx.AsyncClient(timeout=timeout, proxy=proxy, trust_env=False)
+
+
 class TranslateEngine(str, Enum):
     """翻译引擎"""
     OPENAI = "openai"
@@ -60,7 +100,7 @@ class OpenAITranslator(BaseTranslator):
     
     def __init__(self, config: TranslateConfig):
         self.config = config
-        self.api_key = config.api_key
+        self.api_key = _normalize_api_key(config.api_key)
         self.api_base = config.api_base or "https://api.openai.com/v1"
         # OpenAI 默认模型 gpt-4o-mini
         self.model = config.model or "gpt-4o-mini"
@@ -71,15 +111,13 @@ class OpenAITranslator(BaseTranslator):
         if not text or not self.api_key:
             return None
         
-        import httpx
-        
         prompt = f"""Translate the following text from {self.config.source_lang} to {self.config.target_lang}.
 Only output the translation result, no explanations.
 
 Text: {text}"""
-        
+
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with _new_client(timeout=self.timeout) as client:
                 response = await client.post(
                     f"{self.api_base}/chat/completions",
                     headers={
@@ -101,7 +139,8 @@ Text: {text}"""
                 return data["choices"][0]["message"]["content"].strip()
         
         except Exception as e:
-            logger.error(f"OpenAI translate error: {e}")
+            # 展开底层原因（铁律：str(TimeoutError()) 是空串，必须带类型名）
+            logger.error("OpenAI translate error [%s]: %s", type(e).__name__, e)
             return None
     
     async def translate_batch(self, texts: list[str]) -> list[Optional[str]]:
@@ -144,14 +183,11 @@ class GoogleTranslator(BaseTranslator):
             return await self._translate_httpx(text)
         
         except Exception as e:
-            logger.error(f"Google translate error: {e}")
+            logger.error("Google translate error [%s]: %s", type(e).__name__, e)
             return None
     
     async def _translate_httpx(self, text: str) -> Optional[str]:
         """使用 httpx 直接调用 Google Translate API"""
-        import httpx
-        import urllib.parse
-        
         url = "https://translate.googleapis.com/translate_a/single"
         params = {
             "client": "gtx",
@@ -162,7 +198,7 @@ class GoogleTranslator(BaseTranslator):
         }
         
         try:
-            async with httpx.AsyncClient(timeout=30) as client:
+            async with _new_client(timeout=30) as client:
                 response = await client.get(url, params=params)
                 response.raise_for_status()
                 data = response.json()
@@ -176,7 +212,7 @@ class GoogleTranslator(BaseTranslator):
                 return result
         
         except Exception as e:
-            logger.error(f"Google translate httpx error: {e}")
+            logger.error("Google translate httpx error [%s]: %s", type(e).__name__, e)
             return None
     
     async def translate_batch(self, texts: list[str]) -> list[Optional[str]]:
@@ -193,7 +229,7 @@ class DeepLTranslator(BaseTranslator):
     
     def __init__(self, config: TranslateConfig):
         self.config = config
-        self.api_key = config.api_key
+        self.api_key = _normalize_api_key(config.api_key)
         self.api_base = config.api_base or "https://api-free.deepl.com/v2"
         # 移植自上游 ee1823c：付费 API 强制使用最优模型 quality_optimized；
         # DeepL 免费 API(api-free 端点)不支持 model_type 参数，传了会返回 400，故仅在付费端点启用。
@@ -215,10 +251,8 @@ class DeepLTranslator(BaseTranslator):
         if not text or not self.api_key:
             return None
 
-        import httpx
-
         try:
-            async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+            async with _new_client(timeout=self.config.timeout) as client:
                 response = await client.post(
                     f"{self.api_base}/translate",
                     headers={
@@ -233,7 +267,7 @@ class DeepLTranslator(BaseTranslator):
                 return data["translations"][0]["text"]
 
         except Exception as e:
-            logger.error(f"DeepL translate error: {e}")
+            logger.error("DeepL translate error [%s]: %s", type(e).__name__, e)
             return None
 
     async def translate_batch(self, texts: list[str]) -> list[Optional[str]]:
@@ -241,10 +275,8 @@ class DeepLTranslator(BaseTranslator):
         if not texts or not self.api_key:
             return [None] * len(texts)
 
-        import httpx
-
         try:
-            async with httpx.AsyncClient(timeout=self.config.timeout) as client:
+            async with _new_client(timeout=self.config.timeout) as client:
                 response = await client.post(
                     f"{self.api_base}/translate",
                     headers={
@@ -259,7 +291,7 @@ class DeepLTranslator(BaseTranslator):
                 return [t["text"] for t in data["translations"]]
 
         except Exception as e:
-            logger.error(f"DeepL batch translate error: {e}")
+            logger.error("DeepL batch translate error [%s]: %s", type(e).__name__, e)
             return [None] * len(texts)
 
 
