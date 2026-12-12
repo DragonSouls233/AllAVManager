@@ -302,7 +302,7 @@ async def main(
                     # 判断返回内容是否有问题
                     debug_info = f"请求错误: {error}"
                     LogBuffer.info().write(web_info + debug_info)
-                    if "HTTP 401" in error:
+                    if "HTTP 401" in str(error or ""):
                         debug_info = f"请检查 API Token 是否正确: {api_token} "
                         LogBuffer.info().write(web_info + debug_info)
                     raise Exception(debug_info)
@@ -336,7 +336,7 @@ async def main(
             else:
                 search_keyword_list, series_ex, date = get_search_keyword(file_path)
                 for search_keyword in search_keyword_list:
-                    url_search = f"https://api.theporndb.net/movies?q={search_keyword}&per_page=100"
+                    url_search = f"https://api.theporndb.net/movies?q={search_keyword}&per_page=25"
                     debug_info = f"请求地址: {url_search} "
                     LogBuffer.info().write(web_info + debug_info)
                     res_search, error = await manager.computed.async_client.get_json(url_search, headers=headers)
@@ -345,7 +345,7 @@ async def main(
                         # 判断返回内容是否有问题
                         debug_info = f"请求错误: {url_search}"
                         LogBuffer.info().write(web_info + debug_info)
-                        if "HTTP 401" in error:
+                        if "HTTP 401" in str(error or ""):
                             debug_info = f"请检查 API Token 是否正确: {api_token} "
                             LogBuffer.info().write(web_info + debug_info)
                         raise Exception(debug_info)
@@ -366,7 +366,7 @@ async def main(
                 # 判断返回内容是否有问题
                 debug_info = f"请求错误: {error} "
                 LogBuffer.info().write(web_info + debug_info)
-                if "HTTP 401" in error:
+                if "HTTP 401" in str(error or ""):
                     debug_info = f"请检查 API Token 是否正确: {api_token} "
                     LogBuffer.info().write(web_info + debug_info)
                 raise Exception(debug_info)

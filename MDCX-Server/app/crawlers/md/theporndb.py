@@ -20,6 +20,18 @@ from app.utils.http_client import AsyncHttpClient
 
 logger = logging.getLogger(__name__)
 
+
+def _is_rate_limited(error) -> bool:
+    """ThePornDB 限流识别（ref43-Hazard804-mdcx ef2c27e fix）。
+
+    站点限流由 Cloudflare 计数窗口触发（HTTP 429），冷却期内即便换关键词/
+    换 scenes↔movies 类型也是同一份配额 ⇒ 继续请求只会加深限流。命中后应
+    立即停止遍历，让上层记录失败而不是耗尽配额。
+    """
+    text = str(error or "")
+    return "429" in text or "限流" in text or "rate limit" in text.lower()
+
+
 # ===== MDCX 原始解析函数 =====
 
 def similarity(a, b):
@@ -308,7 +320,7 @@ async def main(
                         # 判断返回内容是否有问题
                         debug_info = f"请求错误: {error}"
                         LogBuffer.info().write(web_info + debug_info)
-                        if "HTTP 401" in error:
+                        if "HTTP 401" in str(error or ""):
                             debug_info = f"请检查 API Token 是否正确: {api_token} "
                             LogBuffer.info().write(web_info + debug_info)
                         raise Exception(debug_info)
@@ -340,16 +352,23 @@ async def main(
             if title and not hash_data:
                 search_keyword_list, series_ex, date = get_search_keyword(file_path)
                 for search_keyword in search_keyword_list:
-                    url_search = f"https://api.theporndb.net/scenes?parse={search_keyword}&per_page=100"
+                    # 🔴 2026-12-12 P2（ref43 da3573e）：ThePornDB 搜索接口
+                    # per_page 上限为 25，超过直接返回 422 使整个搜索失败。
+                    # 原写死 100 必然 422，已改 25。
+                    url_search = f"https://api.theporndb.net/scenes?parse={search_keyword}&per_page=25"
                     debug_info = f"请求地址: {url_search} "
                     LogBuffer.info().write(web_info + debug_info)
                     res_search, error = await manager.computed.async_client.get_json(url_search, headers=headers)
 
                     if res_search is None:
-                        # 判断返回内容是否有问题
-                        debug_info = f"请求错误: {url_search}"
+                        # 判断返回内容是否有问题（error 可能为 None，用 str 包一层）
+                        err_text = str(error or "")
+                        if _is_rate_limited(err_text):
+                            # 命中 CF 限流：换关键词也是同一份配额，立即停止
+                            raise Exception(f"ThePornDB 站点限流中（{err_text[:80]}），跳过剩余关键词")
+                        debug_info = f"请求错误: {url_search} {err_text[:120]}"
                         LogBuffer.info().write(web_info + debug_info)
-                        if "HTTP 401" in error:
+                        if "HTTP 401" in err_text:
                             debug_info = f"请检查 API Token 是否正确: {api_token} "
                             LogBuffer.info().write(web_info + debug_info)
                         raise Exception(debug_info)
