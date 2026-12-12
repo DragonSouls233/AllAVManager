@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import date
 from typing import Optional
 
@@ -39,6 +40,53 @@ LIBREDMM_META = {
     "auth": "无（公开 API，免 Cookie）",
     "deprecated_after": None,
 }
+
+
+def _normalize_code(value) -> str:
+    """番号归一用于精确比对：忽略大小写与所有分隔符。"""
+    return re.sub(r"[^0-9A-Z]", "", str(value or "").upper())
+
+
+def _codes_match(expected: str, site_code: str) -> bool:
+    """判断站点返回番号是否就是请求的番号（防站点归一错片）。
+
+    🔴 2026-12-12 实测（ref43-Hazard804-mdcx 8ae13f8 同样记录）：
+      `GET /api/v1/movies/SSIS-001-4K` 返回 HTTP 200，但 ``movie.code = SSIS-014``
+      —— 站点把 ``SSIS-001-4K`` 归一成了 ``SSIS-014``，是**完全不同的另一部作品**
+      （梦乃あいか）。若直接采用会把我方 SSIS-001-4K 文件的标题/演员/封面写成错片数据。
+    判定规则（对齐 ref43 ``codes_match``）：归一后完全相等才通过；只额外容忍输入带
+    字母后缀（``-C`` 中文字幕版 / ``-UC`` 破解版，同一作品）；**数字后缀一律视为不同作品**
+    （``SSIS-001-4K``→归一 ``SSIS0014K`` ≠ ``SSIS014`` ⇒ 拒绝）。
+    """
+    target = _normalize_code(expected)
+    code = _normalize_code(site_code)
+    if not target or not code:
+        return False
+    if target == code:
+        return True
+    # 仅容忍纯字母后缀（C/UC 等版本标识，仍属同一作品）
+    return bool(target.startswith(code) and re.fullmatch(r"[A-Z]{1,3}", target[len(code):]))
+
+
+def _map_review_rating(review) -> tuple[Optional[float], Optional[int]]:
+    """LibreDMM 的 ``review``（DMM 星级 1~5）→ 本仓 10 分制的 (rating, votes)。
+
+    🔴 2026-12-12（ref141-javinizer-go 2ce36f7「scale LibreDMM ratings」）：
+      ``review.average`` 是 **5 分制**，而本仓全链路（merger 的 0-10 过滤、
+      前端展示、NFO rating）都按 10 分制。不 ×2 会让 4.2 星的片子在库里
+      显示 4.2 分，并在多源合并时被当成低分源输给别的源。
+      参考实现同样乘 2：``internal/scraper/libredmm/libredmm.go`` → ``Score: Average * 2``。
+    """
+    if not isinstance(review, dict):
+        return None, None
+    try:
+        avg = review.get("average")
+        count = review.get("count")
+        rating = float(avg) * 2 if avg else None
+        votes = int(count) if count else None
+    except (ValueError, TypeError):
+        return None, None
+    return rating, votes
 
 
 def _parse_date(s: Optional[str]) -> Optional[date]:
@@ -104,14 +152,23 @@ class LibreDmmCrawler(BaseCrawler):
             # 源站明确应答但无该番号数据 ⇒ 不喂熔断（同 PH empty_metadata 口径）
             raise ResourceUnavailable("libredmm:not_found", kind="not_found")
 
+        # 🔴 番号严格比对（2026-12-12）：站点会把 SSIS-001-4K 归一成 SSIS-014 返回
+        # 另一部作品，HTTP 仍是 200。校验失败是「确定性不匹配」，按铁律抛
+        # ResourceUnavailable（绝不 return None，否则被 engine 记失败+触发熔断）。
+        site_code = str(movie.get("code") or movie.get("base_code") or "")
+        if site_code and not _codes_match(code, site_code):
+            logger.warning(
+                "LibreDMM 番号比对失败，丢弃错片: 请求=%s 站点返回=%s 标题=%s",
+                code, site_code, str(movie.get("title") or "")[:60],
+            )
+            raise ResourceUnavailable(
+                f"libredmm:code_mismatch(request={code},site={site_code})", kind="not_found"
+            )
+
         cover = movie.get("cover") or {}
         sample_images = movie.get("sample_images") or []
         review = movie.get("review") or {}
-        try:
-            rating = float(review.get("average")) if review.get("average") else None
-            votes = int(review.get("count")) if review.get("count") else None
-        except (ValueError, TypeError):
-            rating, votes = None, None
+        rating, votes = _map_review_rating(review)
 
         def names(key: str) -> list[str]:
             return [str(x.get("name")) for x in (movie.get(key) or []) if isinstance(x, dict) and x.get("name")]
