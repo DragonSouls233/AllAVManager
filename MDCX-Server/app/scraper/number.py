@@ -2273,6 +2273,22 @@ def extract_number_from_path(
 
 # ── 番号错配通用校验（2026-12-12 P1，ref141-javinizer-go ca9735a 等一组 fix）──
 _JAV_CODE_SHAPE_RE = re.compile(r"^[A-Z]{2,6}-?\d{2,6}$", re.IGNORECASE)
+# 版本后缀（-C/中文版、-UC、-U）——同一作品的合法变体，比对前先剥掉。
+_JAV_VERSION_SUFFIX_RE = re.compile(r"-?(?:UC|C|U)$")
+
+
+def _jav_match_key(code: str):
+    """JAV 番号比对 key = (字母前缀, 数字 int)；非标准形态返回 None 放行。
+
+    🔴 2026-12-12 修复：不能复用 `normalize_number` 判前导零——它只归特定前缀，
+    `ABP-998`→`ABP998` 而 `ABP-0998`→`ABP0998`，会误杀正常番号（实测误杀 1/19）。
+    这里按 code_verify._strong_norm 的成熟口径：字母段保留、数字段 int 化去前导零。
+    """
+    s = _JAV_VERSION_SUFFIX_RE.sub("", code.strip().upper())
+    if not _JAV_CODE_SHAPE_RE.match(s):
+        return None
+    m = re.match(r"^([A-Z]{2,6})-?(\d{2,6})$", s)
+    return (m.group(1), int(m.group(2))) if m else None
 
 
 def scraped_code_matches(expected: str, scraped: str) -> bool:
@@ -2309,16 +2325,11 @@ def scraped_code_matches(expected: str, scraped: str) -> bool:
     req_base = req_base or exp_up
     got_base = got_base or got_up
     # 只对标准 JAV 番号形态启用；其它形态（中文/PH/FC2/纯数字等）不在此管
-    if not _JAV_CODE_SHAPE_RE.match(req_base) or not _JAV_CODE_SHAPE_RE.match(got_base):
+    req_key = _jav_match_key(req_base)
+    got_key = _jav_match_key(got_base)
+    if req_key is None or got_key is None:
+        return True  # 非标准形态（含已剥版本后缀后仍不合规）⇒ 放行
+    if req_key == got_key:
         return True
-    req_norm = _normalize_padded_catalog_number(normalize_number(req_base).replace("-", ""))
-    got_norm = _normalize_padded_catalog_number(normalize_number(got_base).replace("-", ""))
-    if req_norm == got_norm:
-        return True
-    # 容忍纯字母版本后缀（C/UC/U）：SSIS001C 对 SSIS001
-    if req_norm.startswith(got_norm) and re.fullmatch(r"[A-Z]{1,3}", req_norm[len(got_norm):]):
-        return True
-    if got_norm.startswith(req_norm) and re.fullmatch(r"[A-Z]{1,3}", got_norm[len(req_norm):]):
-        return True
-    # 走到这里 = 数字主体不同 ⇒ 明确是另一部作品
+    # 走到这里 = 字母前缀或数字主体不同 ⇒ 明确是另一部作品
     return False
