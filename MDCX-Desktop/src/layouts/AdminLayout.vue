@@ -186,14 +186,14 @@ const shell = useShellStatsStore()
 const collapsed = ref(false)
 const paletteOpen = ref(false)
 
-// ===== keep-alive 排除表（逐字保留）=====
-const excludeCache = computed(() => {
-  const p = route.path
-  if (p.startsWith('/movie/') || p.startsWith('/play/') || p.startsWith('/actors/')) {
-    return ['MovieDetail', 'Play', 'ActorDetail']
-  }
-  return []
-})
+// ===== keep-alive 排除表 =====
+// 详情页（影片/播放/演员）一律不缓存：
+// 它们的 `route.params.id` 在离开后仍会被其它页面的同参数路由改写，
+// 缓存下来的 watcher 会拿「新页面的 id」去请求「旧页面的接口」——
+// 典型症状就是看完演员 A 点开影片 B 时，冒出 `GET /pornhub/actors/{影片id}` → 404「演员不存在」。
+// 之前这里按 path 前缀判断（只有已经在 /movie、/play、/actors 下才排除），
+// 而模块页是 /pornhub/movies/:id 这类前缀，条件永远不成立 ⇒ 详情页一直被缓存。
+const excludeCache = ['MovieDetail', 'Play', 'ActorDetail']
 
 // ===== 版本 =====
 const currentVersion = computed(() => shell.version || '0.1.0')

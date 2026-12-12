@@ -225,13 +225,14 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { usePornhubStore } from '@/stores/pornhub'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getAvatarSrc } from '@/utils/media'
 import { scrapeAllPornhubActorProfilesEnhanced, pornhubBackfillUrls, verifyPornhubActorUrls } from '@/api/pornhub'
 
 const router = useRouter()
+const route = useRoute()
 const store = usePornhubStore()
 const keyword = ref('')
 const loading = ref(false)
@@ -541,6 +542,13 @@ function handleAvatarError(e) {
 }
 
 onMounted(async () => {
+  // 从影片详情/榜单跳过来时可能带 ?search=名字（演员 id 解析不到时的兜底入口），
+  // 先把关键词填进搜索框，再按它加载 —— 否则用户会落到未过滤的整库列表上。
+  const q = String(route.query.search || '').trim()
+  if (q) {
+    keyword.value = q
+    store.actorPage = 1
+  }
   // 国籍 TAB 与演员列表并行加载，互不阻塞
   await Promise.all([loadNationalityTabs(), loadActors()])
 })

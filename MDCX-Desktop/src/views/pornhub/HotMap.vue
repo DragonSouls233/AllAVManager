@@ -9,8 +9,16 @@
           放在一起才看得出谁在往上走。
           <span v-if="board?.meta?.latest_date" class="hm-date">
             数据日 {{ board.meta.latest_date }}
-            <template v-if="board.meta.baseline_date"> · 基线 {{ board.meta.baseline_date }}</template>
+            <template v-if="board.meta.baseline_date">
+              · 基线 {{ board.meta.baseline_date }}
+              <template v-if="board.meta.effective_days">
+                （实际 {{ board.meta.effective_days }} 天）
+              </template>
+            </template>
           </span>
+          <!-- 窗口回退：抓取不是每天都跑，1 天/7 天/30 天经常找不到严格对齐的基线。
+               这时退到已有快照里最接近的一天，并在这里说清楚，而不是给个空榜。 -->
+          <span v-if="baselineNotice" class="hm-note">· {{ baselineNotice }}</span>
         </p>
       </div>
       <div class="hm-actions">
@@ -21,12 +29,22 @@
           <el-option :value="250" label="抓 250 位（填满上升）" />
           <el-option :value="500" label="抓 500 位（三档全开）" />
         </el-select>
+        <!-- 默认「续抓」：今天已有快照的人跳过。上次被中断/没抓完时，再点一次只补剩下的。 -->
+        <el-checkbox
+          v-model="forceRefresh" size="small"
+          title="勾选后不跳过今天已抓过的人，全部重新抓一遍（会刷新播放量，耗时同样长）"
+        >强制重抓</el-checkbox>
         <el-button
           type="primary" size="small"
           :loading="refreshing || isRunning"
           :disabled="isRunning"
           @click="startRefresh"
         >{{ isRunning ? '抓取中…' : '抓取今日榜单' }}</el-button>
+        <!-- 一次 200 位要跑几分钟：必须能停，否则只能干等或重启服务 -->
+        <el-button
+          v-if="isRunning" size="small" type="danger" plain
+          :loading="cancelling" @click="stopRefresh"
+        >停止抓取</el-button>
         <el-button size="small" :loading="loading" @click="loadBoard">刷新视图</el-button>
       </div>
     </header>
@@ -89,16 +107,21 @@
       </div>
     </div>
 
-    <!-- ── 抓取进度（后端每 2 个/2 秒写一次；这里显示已抓、用时、预计剩余）── -->
+    <!-- ── 抓取进度（后端每 3 秒心跳一次；这里显示已抓、在抓、用时、预计剩余）── -->
     <div v-if="isRunning" class="hm-running">
       <span class="run-label">
-        正在抓取 {{ progress.found || progress.requested || 0 }} 位：
-        <strong>{{ doneCount }}</strong> / {{ progress.found || progress.requested || 0 }}
+        正在抓取 {{ runTotal }} 位：
+        <strong>{{ doneCount }}</strong> / {{ runTotal }}
         <span v-if="progress.by_type && (progress.by_type.pornstar || progress.by_type.model)">
           （职业 {{ progress.by_type.pornstar || 0 }} · 模特 {{ progress.by_type.model || 0 }}）
         </span>
+        <span v-if="progress.skipped" class="run-eta">
+          跳过今天已抓 {{ progress.skipped }} 位
+        </span>
         <span v-if="progress.failed" class="run-fail">失败 {{ progress.failed }}</span>
+        <span v-if="progress.in_flight" class="run-eta">同时在抓 {{ progress.in_flight }} 个</span>
         <span v-if="elapsedText" class="run-eta">{{ elapsedText }}</span>
+        <span v-if="lastSavedText" class="run-eta">{{ lastSavedText }}</span>
       </span>
       <el-progress
         :percentage="runPercent" :stroke-width="8" :show-text="false"
@@ -163,11 +186,21 @@
       <div v-if="!loading && !tiles.length" class="hm-empty">
         <el-empty :description="emptyText" :image-size="90">
           <div class="hm-empty-actions">
-            <el-button type="primary" size="small" @click="startRefresh">抓取今日榜单</el-button>
-            <!-- 这一档没数据，多半是抓取数量没覆盖到：直接给出补齐按钮 -->
+            <!-- 抓取进行中就别让点：点了只会再吃一次 409，白白刷一堆红条 -->
+            <el-button
+              type="primary" size="small"
+              :disabled="isRunning" :loading="isRunning"
+              @click="startRefresh"
+            >{{ isRunning ? '抓取中…' : '抓取今日榜单' }}</el-button>
+            <!-- 这一档没数据、但别的档有 ⇒ 给一个明确的「去看哪一档」按钮，
+                 而不是让用户自己一格一格试（模特榜只有几十位时上升/遗珠必然为空） -->
+            <el-button
+              v-if="altMode" size="small" type="warning" plain
+              @click="setMode(altMode.key)"
+            >看「{{ altMode.label }}」（{{ altMode.count }} 位）</el-button>
             <el-button
               v-if="suggestLimit > fetchLimit" size="small" type="success" plain
-              @click="quickFetch(suggestLimit)"
+              :disabled="isRunning" @click="quickFetch(suggestLimit)"
             >抓 {{ suggestLimit }} 位补齐「{{ modeLabel }}」</el-button>
             <el-button size="small" @click="pickFile">导入 hotmap.cam data.json</el-button>
           </div>
@@ -176,8 +209,9 @@
             隔天再抓一次才会出现涨幅。每天抓一次即可长期可用。<br>
             「上升新星」= 榜单第 <strong>51-250</strong> 位，「遗珠」= 第 <strong>251-500</strong> 位：
             只抓 100 位时这两档一定是空的，要抓 <strong>250 / 500</strong> 位才会出现。
+            <template v-if="rankHint"><br>{{ rankHint }}</template>
             <template v-if="lastRun?.requested">
-              最近一次只抓了前 <strong>{{ lastRun.requested }}</strong> 位，
+              <br>最近一次只抓了前 <strong>{{ lastRun.requested }}</strong> 位，
               名次之外的演员库里根本没有，切档位也变不出来。
             </template>
           </p>
@@ -274,6 +308,13 @@
         最近一次抓取：{{ lastRun.gender === 'male' ? '男' : '女' }}榜 · 存 {{ lastRun.saved }} 位
         <template v-if="lastRun.failed"> · 失败 {{ lastRun.failed }}</template>
         <template v-if="lastRun.elapsed_sec"> · {{ lastRun.elapsed_sec }}s</template>
+        <template v-if="lastRun.cancelled"> · 已手动停止</template>
+      </span>
+      <!-- 上一轮的进度残留：说清楚是"中断"而不是"还在跑" -->
+      <span v-if="status?.progress?.stale" class="hm-warn">
+        ⚠ 上一轮抓取没有正常结束（{{ status.progress.stale_age_sec
+          ? `已 ${_fmtSec(status.progress.stale_age_sec)} 无进度`
+          : '服务重启或任务被中断' }}），已解除「抓取中」状态
       </span>
       <span v-if="lastRun?.errors?.length" class="hm-warn" :title="lastRun.errors.join('\n')">
         ⚠ {{ lastRun.errors[0] }}
@@ -355,7 +396,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   getHotmapBoard, getHotmapStatus, refreshHotmap, importHotmapRows,
-  getPornhubHotmapPerformer,
+  getPornhubHotmapPerformer, cancelHotmap,
 } from '@/api/pornhub'
 import { squarify, growthColor } from '@/utils/treemap'
 
@@ -378,6 +419,9 @@ const WINDOWS = [
   { key: '7d', label: '7 天' },
   { key: '30d', label: '30 天' },
 ]
+// 名次口径（必须与后端 MODES 一致）：用来解释「这一档为什么是空的」
+const MODE_RANGE = { rising: [51, 250], gems: [251, 500], celebs: [1, 50] }
+const loOf = (key) => (MODE_RANGE[key] || [0, 0])[0]
 
 const mode = ref('rising')
 const gender = ref('female')
@@ -394,7 +438,12 @@ const board = ref(null)
 const status = ref(null)
 const loading = ref(false)
 const refreshing = ref(false)
-const fetchLimit = ref(100)
+const cancelling = ref(false)
+// 默认「续抓」（跳过今天已抓过的）；勾上 this = 全部重抓，刷新播放量
+const forceRefresh = ref(false)
+// 默认抓 200 位：这是「上升新星(51-250)」能用起来的最低档，
+// 100 位时默认档位必然空一半 —— 用户会以为抓取坏了。
+const fetchLimit = ref(200)
 
 const mapWrap = ref(null)
 const mapWidth = ref(960)
@@ -411,12 +460,16 @@ let pollTimer = null
 const modeLabel = computed(() => MODES.find(m => m.key === mode.value)?.label || '')
 const lastRun = computed(() => status.value?.last_run || board.value?.meta?.last_run || null)
 
-// 抓取进度（后端每 10 个写一次 hotmap_meta["progress"]）
+// 抓取进度（后端每 3 秒心跳一次写入 hotmap_meta["progress"]）
 const progress = computed(() => status.value?.progress || {})
 const isRunning = computed(() => !!progress.value?.running)
 const doneCount = computed(() => (progress.value.saved || 0) + (progress.value.failed || 0))
+// todo = 本轮真正要抓的人数（同日续抓会小于 found）；老后端没有 todo 就退回 found
+const runTotal = computed(() =>
+  progress.value.todo ?? progress.value.found ?? progress.value.requested ?? 0,
+)
 const runPercent = computed(() => {
-  const total = progress.value.found || progress.value.requested || 0
+  const total = runTotal.value
   if (!total) return 0
   return Math.min(100, Math.round((doneCount.value / total) * 100))
 })
@@ -435,6 +488,21 @@ const elapsedText = computed(() =>
 const etaText = computed(() =>
   progress.value.eta_sec > 0 ? `预计还剩 ${_fmtSec(progress.value.eta_sec)}` : '',
 )
+/** 刚抓到谁 —— 让人一眼看出「还在往前跑」，而不是数字卡着不动 */
+const lastSavedText = computed(() => {
+  const name = progress.value.last_saved
+  if (!name || !isRunning.value) return ''
+  return `刚抓到 ${name}`
+})
+
+// 窗口回退提示：抓取不是每天都跑，1d/7d/30d 经常没有严格对齐的基线
+const baselineNotice = computed(() => {
+  const m = board.value?.meta
+  if (!m?.baseline_fallback || !m.effective_days) return ''
+  const win = WINDOWS.find(w => w.key === window.value)
+  return `库里只有 ${m.available_days || '?'} 天快照，没有 ${win?.key?.replace('d', '') || ''} 天前的基线，已按 ${m.effective_days} 天计算`
+})
+
 
 // 本地库对照：已入库 / 仅收录 / 未入库
 const localSummary = computed(() => board.value?.meta?.local_summary || null)
@@ -468,9 +536,40 @@ const emptyText = computed(() => {
     const c = meta.mode_counts || {}
     const total = (c.celebs || 0) + (c.rising || 0) + (c.gems || 0)
     if (!total) return '今天抓到的演员都还没有基准数据（昨天没抓到同一批人）'
+    // 名次口径差异：遗珠要 251-500 位，但这一轮只覆盖到第 N 位 —— 说清楚是"抓得不够"，
+    // 而不是"没有数据"。模特榜尤其明显：200 位里可能只有 40 来个是模特。
+    const rankMax = Number(meta.rank_max) || 0
+    const [lo, hi] = MODE_RANGE[mode.value] || [0, 0]
+    if (rankMax && rankMax < lo) {
+      return `「${modeLabel.value}」要第 ${lo}-${hi} 位，这一轮只覆盖到第 ${rankMax} 位`
+    }
     return `当前档位暂无数据（头部 ${c.celebs || 0} / 上升 ${c.rising || 0} / 遗珠 ${c.gems || 0}）`
   }
   return '暂无数据'
+})
+
+/** 这一档为什么空 —— 空状态里补一句可执行的说明 */
+const rankHint = computed(() => {
+  const meta = board.value?.meta
+  const rankMax = Number(meta?.rank_max) || 0
+  if (!rankMax) return ''
+  const lo = loOf(mode.value)
+  if (rankMax >= lo) return ''
+  const typeLabel = PERFORMER_TYPES.find(t => t.key === performerType.value)?.label || '该'
+  return `这一轮「${typeLabel}」只覆盖到第 ${rankMax} 位（榜单元数据里模特和职业演员混排，`
+    + `抓 ${lastRun.value?.requested || fetchLimit.value} 位不等于某一类有这么多位）；`
+    + `要看第 ${lo} 位以后就得把抓取量调大再抓一次。`
+})
+
+/** 其它档位里数据最多的那个：给空状态一个「一键切过去」的出口 */
+const altMode = computed(() => {
+  const c = board.value?.meta?.mode_counts || {}
+  const cands = MODES
+    .filter(m => m.key !== mode.value)
+    .map(m => ({ ...m, count: Number(c[m.key]) || 0 }))
+    .filter(m => m.count > 0)
+    .sort((a, b) => b.count - a.count)
+  return cands[0] || null
 })
 
 // 当前档位要抓多少位才能有数据：上升(51-250)→250，遗珠(251-500)→500，头部→50
@@ -481,6 +580,7 @@ const suggestLimit = computed(() => {
 })
 
 async function quickFetch(n) {
+  if (isRunning.value) return
   fetchLimit.value = n
   await startRefresh()
 }
@@ -564,12 +664,15 @@ function setPerformerType(v) {
 }
 
 async function startRefresh() {
+  const force = !!forceRefresh.value
   try {
     await ElMessageBox.confirm(
       `将从 PornHub 官方榜单抓取前 ${fetchLimit.value} 位（${gender.value === 'male' ? '男' : '女'}，` +
       '职业演员与认证模特混排在同一页，会一起抓下来并按类型分开统计）。\n' +
-      '限速抓取（4 路并发），约需 ' + Math.max(1, Math.round(fetchLimit.value * 3 / 60)) + ' 分钟，可在后台运行。\n' +
-      '同一天重复抓取只更新数据，不会重复建快照。',
+      (force
+        ? '已勾选「强制重抓」：今天抓过的人会重新抓一遍（刷新播放量）。\n'
+        : '今天已经抓过的人会自动跳过（上次没抓完就再点一次，只补剩下的）；要全部重抓请勾「强制重抓」。\n') +
+      '限速抓取（6 路并发，整轮复用连接），约需 ' + Math.max(1, Math.round(fetchLimit.value * 2 / 60)) + ' 分钟，可在后台运行，也可以随时点「停止抓取」。',
       '抓取今日榜单',
       { confirmButtonText: '开始抓取', cancelButtonText: '取消', type: 'info' },
     )
@@ -578,17 +681,36 @@ async function startRefresh() {
   refreshing.value = true
   try {
     const res = await refreshHotmap({
-      gender: gender.value, limit: fetchLimit.value, list_type: 'both',
+      gender: gender.value, limit: fetchLimit.value, list_type: 'both', force,
     })
     ElMessage.success(res?.message || '已开始抓取（后台进行）')
     startPolling()
   } catch (e) {
-    // 409 = 已有任务在跑，把后端的具体进度透出来，别只说"失败"
+    // 409 = 已有任务在跑（或上一轮正在收尾），把后端的具体说明透出来；
+    // 这里只弹一次 —— 请求已标 silent，全局拦截器不会再补一条。
+    const status = e?.response?.status
     const detail = e?.response?.data?.detail
-    ElMessage.error(detail || '启动抓取失败')
-    if (e?.response?.status === 409) startPolling()
+    if (status === 409) {
+      ElMessage.warning(detail || '已有一轮抓取在进行，请等它跑完再点')
+      startPolling()
+    } else {
+      ElMessage.error(detail || e?.message || '启动抓取失败')
+    }
   } finally {
     refreshing.value = false
+  }
+}
+
+/** 停止当前这一轮（协作式取消：已抓到的部分会入库） */
+async function stopRefresh() {
+  cancelling.value = true
+  try {
+    const res = await cancelHotmap()
+    ElMessage.info(res?.message || '已请求停止，正在收尾')
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '停止失败（可稍后重试）')
+  } finally {
+    cancelling.value = false
   }
 }
 
@@ -597,18 +719,42 @@ function startPolling() {
   const finishedAt = lastRun.value?.finished_at || null
   const begun = Date.now()
   let sawRunning = false
+  let staleTicks = 0
   pollTimer = setInterval(async () => {
-    // 4 路并发后 200 位约 8 分钟；窗口给到 60 分钟，慢网络也不至于半路放弃
-    if (Date.now() - begun > 60 * 60 * 1000) { clearPolling(); return }
+    // 正常几分钟就结束；窗口放到 90 分钟，避免慢网络/大 limit 半路不再轮询
+    if (Date.now() - begun > 90 * 60 * 1000) {
+      clearPolling()
+      ElMessage.warning('已轮询 90 分钟，停止自动刷新进度；可点「刷新视图」查看结果')
+      return
+    }
     await loadStatus()
     if (isRunning.value) sawRunning = true
+
+    // 后端看门狗也会判 stale；这里再兜一层：连续两次拿不到 running 就当结束
+    if (status.value?.progress?.stale) {
+      staleTicks += 1
+      if (staleTicks >= 2) {
+        clearPolling()
+        ElMessage.warning('上一轮抓取已停止更新（可能被中断），已解除「抓取中」状态')
+        await loadBoard()
+        return
+      }
+    }
+
     const run = status.value?.last_run
     const done = sawRunning ? !isRunning.value : false
     const newRun = run && run.finished_at && run.started_at !== finishedAt
     if (done || newRun) {
       clearPolling()
       if (run?.saved !== undefined) {
-        ElMessage.success(`抓取完成：存 ${run.saved} 位，失败 ${run.failed || 0}`)
+        if (run.cancelled) {
+          ElMessage.warning(`已停止：存 ${run.saved} 位，失败 ${run.failed || 0}`)
+        } else if (!run.saved && run.skipped) {
+          ElMessage.info(`今天这 ${run.found} 位都已经抓过了（跳过 ${run.skipped} 位）；要刷新播放量请勾「强制重抓」`)
+        } else {
+          const skipped = run.skipped ? `，跳过已抓 ${run.skipped} 位` : ''
+          ElMessage.success(`抓取完成：存 ${run.saved} 位，失败 ${run.failed || 0}${skipped}`)
+        }
       }
       await loadBoard()
     }
@@ -738,6 +884,8 @@ onBeforeUnmount(() => {
 .hm-title h2 { margin: 0; font-size: 20px; color: var(--text-primary); }
 .hm-sub { margin: 4px 0 0; font-size: 12px; color: var(--text-secondary); max-width: 720px; line-height: 1.6; }
 .hm-date { margin-left: 6px; color: var(--text-placeholder); }
+/* 窗口回退说明：琥珀色，和"数据日/基线"这行区分开，别被当成普通说明文字滑过去 */
+.hm-note { margin-left: 6px; color: #e6a23c; }
 .hm-actions { display: flex; gap: 8px; align-items: center; }
 
 /* 控制条 */

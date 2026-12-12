@@ -2608,12 +2608,16 @@ async def hotmap_refresh(
     gender: str = Query("female", description="female / male"),
     limit: int = Query(100, ge=1, le=500, description="抓多少个演员（每人一次请求，建议 ≤100）"),
     list_type: str = Query("both", description="both(默认，职业+模特一起抓) / pornstar / model"),
+    force: bool = Query(
+        False,
+        description="false（默认）= 同日续抓，今天已有快照的人跳过；true = 全部重抓（刷新播放量）",
+    ),
 ):
     """后台抓一轮榜单快照。
 
     榜单页里职业(`/pornstar/`)与模特(`/model/`)混排，一次抓全，落库按类型分开存。
-    ⚠️ 串行 + 1.2s 限速：limit=100 约 3-5 分钟。抓取进度看服务日志
-    `[hotmap] 完成 ...` 或 `GET /hotmap/status` 里的 last_run。
+    ⚠️ 6 路并发 + 1.2s 限速 + 整轮复用连接：limit=200 约 3~6 分钟。
+    进度看 `GET /hotmap/status` 的 `progress`（后端每 3 秒心跳一次）。
     """
     from app.services.pornhub_hotmap import GENDERS, PH_TYPES, refresh_hotmap
     from app.services import pornhub_hotmap as _hm
@@ -2628,9 +2632,32 @@ async def hotmap_refresh(
         done = int(progress.get("saved") or 0) + int(progress.get("failed") or 0)
         total = int(progress.get("found") or progress.get("requested") or 0)
         eta = progress.get("eta_sec")
+        age = _hm._progress_age_sec(progress)
         tail = ""
         if isinstance(eta, int) and eta > 0:
             tail = f"，约剩 {max(1, round(eta / 60))} 分钟"
+        # 看门狗：进度超过阈值没更新 ⇒ 这一轮基本已经死了，顺手发取消信号，
+        # 让用户「再点一次」就能重新开跑，而不是只能重启服务。
+        if age is not None and age > _hm.PROGRESS_STALE_SECONDS:
+            _hm.request_cancel()
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"上一轮抓取已 {int(age)} 秒没有进度更新，判定为卡住；"
+                    "已自动发出停止信号，请约 20 秒后再点一次"
+                ),
+            )
+        # 🔴 进度里的 running 已经是 false ⇒ 这一轮抓完了，锁还占着只是因为
+        # 正在写 last_run / 收尾。拿「198+2=200/200」去回"请等它跑完"是误导
+        # （用户实测截图里就是三条一模一样的「200/200」红条）。
+        if not progress.get("running"):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"上一轮刚抓完（存 {done} 位），正在写库收尾，"
+                    "约 10 秒后再点即可"
+                ),
+            )
         raise HTTPException(
             status_code=409,
             detail=f"已有一轮抓取在进行（{done}/{total}{tail}），请等它跑完再点",
@@ -2638,18 +2665,33 @@ async def hotmap_refresh(
 
     async def _run():
         try:
-            await refresh_hotmap(gender=gender, limit=limit, list_type=list_type)
+            await refresh_hotmap(gender=gender, limit=limit, list_type=list_type, force=force)
         except Exception:
             logger.exception("hotmap 后台抓取失败")
 
     background_tasks.add_task(_run)
     return {
         "status": "started",
+        "mode": "force" if force else "resume",
         "message": (
-            f"已开始抓取 {gender} 榜单前 {limit} 位（职业+模特混排，4 路并发，后台进行，"
-            f"约 {max(1, round(limit * 3 / 60))} 分钟）"
+            f"已开始抓取 {gender} 榜单前 {limit} 位（职业+模特混排，6 路并发，后台进行，"
+            f"约 {max(1, round(limit * 2 / 60))} 分钟）"
+            + ("" if force else "；今天已抓过的会自动跳过")
         ),
     }
+
+
+@router.post("/hotmap/cancel")
+async def hotmap_cancel():
+    """停止当前这一轮榜单抓取。
+
+    长任务（200 位 ≈ 数分钟）必须能停：前端「停止抓取」按钮走这里。
+    取消是协作式的 —— 已在飞的 HTTP 请求会在超时内结束（≤20s），
+    主循环随后把**已抓到的部分**提交入库，不会丢已抓好的数据。
+    """
+    from app.services.pornhub_hotmap import request_cancel
+
+    return request_cancel()
 
 
 @router.get("/hotmap/performer/{slug}")

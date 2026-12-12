@@ -196,9 +196,18 @@ export async function getHotmapStatus() {
   return api.get('/pornhub/hotmap/status')
 }
 
-/** 后台抓一轮榜单（串行限速，limit=100 约 3-5 分钟） */
+/** 后台抓一轮榜单（6 路并发 + 限速；limit=200 约 3~6 分钟）
+ *
+ * `silent`：409（已有一轮在跑）由页面自己提示一次 —— 否则全局拦截器先弹一条、
+ * 页面 catch 里再弹一条，连点三次就是六条一模一样的红条。
+ */
 export async function refreshHotmap(params = {}) {
-  return api.post('/pornhub/hotmap/refresh', null, { params })
+  return api.post('/pornhub/hotmap/refresh', null, { params, silent: true })
+}
+
+/** 停止当前这一轮抓取（协作式：已抓到的部分会提交入库） */
+export async function cancelHotmap() {
+  return api.post('/pornhub/hotmap/cancel')
 }
 
 /** 单演员播放量历史（抽屉走势） */

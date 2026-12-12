@@ -58,10 +58,42 @@ GENDERS = ("female", "male")
 # 抓取节奏：单页/单资料页之间的间隔（秒）。PornHub 对高频请求很敏感，
 # 1.2s 是实测「不触发 429 也能在 5 分钟内抓完 100 人」的折中值。
 DEFAULT_DELAY = 1.2
-# 资料页并发数（2026-12-11）。串行时单人 3~14s（PH 出网抖动），
-# 100 人要 12.8 分钟；4 路并发 + 每人仍限速 1.2s，200 位压到 ~8 分钟。
+# 资料页并发数。串行时单人 3~14s（PH 出网抖动），100 人要 12.8 分钟。
+# 🔴 2026-12-11（第二轮）：4 路并发实测 200 位仍要 1158s（≈19 分钟），
+#    原因是**每个请求都新建 AsyncHttpClient**（每次重新握手 + 重新选指纹 + 重新探代理），
+#    单请求固定开销 ~15s，把 1.2s 的限速完全淹没了。
+#    现在整轮共用**一个** client（连接复用），并发提到 6；
+#    限速仍在，但固定开销从 ~15s/人 降到 ~1s/人。
 # 上限 8：再高容易吃 429，反而更慢。
-DEFAULT_CONCURRENCY = 4
+DEFAULT_CONCURRENCY = 6
+# 单次请求超时（秒）。PH 正常 2~4s 返回，20s 还没回来基本就是死连接，
+# 早超时早重试比挂着等 30s×3 次更划算。
+FETCH_TIMEOUT = 20
+FETCH_RETRIES = 1
+# 进度超过这么久没更新 ⇒ 认为这一轮已经死了（进程被杀/协程挂死）。
+# 前端据此把「抓取中…」解禁，不再永久卡住。
+PROGRESS_STALE_SECONDS = 300
+# 一轮抓取最多跑多久（兜底）：超时自动收尾并落库已抓到的部分。
+MAX_RUN_SECONDS = 60 * 60
+
+
+# 当前轮次的取消信号（同一时刻只允许一轮，所以模块级单例即可）
+_active_cancel: Optional["asyncio.Event"] = None
+
+
+def request_cancel() -> dict:
+    """请求中止当前这一轮抓取（前端「停止抓取」按钮）。
+
+    只是置位信号：正在飞行的 HTTP 请求会在超时内自行结束，
+    主循环在下一个 tick 收尾并把已抓到的部分落库。
+    """
+    global _active_cancel
+    ev = _active_cancel
+    if ev is None or ev.is_set():
+        return {"status": "idle", "message": "当前没有正在进行的抓取"}
+    ev.set()
+    logger.info("[hotmap] 收到取消请求，等待当前批次收尾")
+    return {"status": "cancelling", "message": "已请求停止，正在收尾（最多 1 个请求超时）"}
 
 # 榜单页里定位「热门演员」那一块，避免把导航栏里的推荐位混进来
 _LIST_BLOCK_RE = re.compile(
@@ -238,7 +270,29 @@ def compute_board(
 
     for slug in by_slug:
         by_slug[slug].sort(key=lambda x: x["snapshot_date"])
-    latest_day = max(s["snapshot_date"] for lst in by_slug.values() for s in lst)
+    all_days = sorted({s["snapshot_date"] for lst in by_slug.values() for s in lst})
+    latest_day = all_days[-1]
+    prev_days = [d for d in all_days if d < latest_day]
+
+    # 基线选日：先按窗口取「≤ 今天-N 天」的最近一天。
+    # 🔴 2026-12-11：抓取不是每天都能跑（用户隔了 8 天才抓第二次），
+    #    严格窗口会让「1 天 / 7 天 / 30 天」全空 —— 用户看到的就是「这些窗口都拉不出来」。
+    #    现在没有严格命中时**退到已有快照里最近的一天**，并在 meta 里如实告知
+    #    `baseline_fallback=True` / `effective_days=N`，前端把窗口按钮标成
+    #    「1 天（实际对比 8 天）」—— 有数据，但不撒谎。
+    window_target = (_parse_day(latest_day) - timedelta(days=days)).isoformat()
+    strict_days = [d for d in prev_days if d <= window_target]
+    baseline_fallback = False
+    if strict_days:
+        base_day = strict_days[-1]
+    elif prev_days:
+        base_day = prev_days[0]
+        baseline_fallback = True
+    else:
+        base_day = None
+    effective_days = (
+        (_parse_day(latest_day) - _parse_day(base_day)).days if base_day else None
+    )
 
     low_baseline = 0
     no_baseline = 0
@@ -249,10 +303,12 @@ def compute_board(
         # 最新一条必须就是全库最新那天，否则这个 slug 今天没抓到，不参与排名
         if latest["snapshot_date"] != latest_day:
             continue
-        target = _parse_day(latest_day) - timedelta(days=days)
+        if base_day is None:
+            no_baseline += 1
+            continue
         base = None
         for s in reversed(lst[:-1]):
-            if _parse_day(s["snapshot_date"]) <= target:
+            if s["snapshot_date"] <= base_day:
                 base = s
                 break
         if base is None:
@@ -296,6 +352,10 @@ def compute_board(
         for key, (lo2, hi2) in MODES.items()
     }
 
+    # 这一类型最多抓到第几名：模特榜只有 46 位时，「上升新星(51-250)」永远是空的，
+    # 前端要能说清「不是没抓到，是这个榜一共只有 N 位」，而不是让用户去抓 500。
+    rank_max = max((it["rank"] for it in items if it.get("rank")), default=0)
+
     items = [it for it in items if it["rank"] and lo <= it["rank"] <= hi]
 
     items.sort(key=lambda x: x["growth_pct"], reverse=True)
@@ -312,8 +372,15 @@ def compute_board(
             "latest_date": latest_day,
             "gender": gender,
             "window": window,
+            "window_days": days,
+            "effective_days": effective_days,
+            "baseline_date": base_day,
+            "baseline_fallback": baseline_fallback,
+            "available_days": len(all_days),
+            "oldest_date": all_days[0] if all_days else None,
             "mode": mode,
             "mode_counts": mode_counts,
+            "rank_max": rank_max,
             "filtered_low_baseline": low_baseline,
             "filtered_no_baseline": no_baseline,
             "min_baseline_views": min_baseline,
@@ -323,24 +390,41 @@ def compute_board(
 
 # ────────────────────────── 抓取 ──────────────────────────
 
-async def _fetch_html(url: str, *, timeout: int = 30) -> Optional[str]:
-    """统一 HTTP 入口（curl_cffi 指纹 + 代理，与全项目一致）。"""
-    try:
-        from app.utils.http_client import AsyncHttpClient
+def new_client():
+    """建一个整轮复用的 HTTP client。
 
-        client = AsyncHttpClient(timeout=timeout, max_retries=2)
+    🔴 之前每个请求都新建 AsyncHttpClient → 每次都要重新建连接池/选指纹/探代理，
+    单人固定开销 ~15s（实测 200 位 19 分钟）。整轮复用一个 client 后，
+    连接复用，实际耗时回到「限速 + PH 响应时间」的量级。
+    """
+    from app.utils.http_client import AsyncHttpClient
+
+    return AsyncHttpClient(timeout=FETCH_TIMEOUT, max_retries=FETCH_RETRIES)
+
+
+async def close_client(client) -> None:
+    close = getattr(client, "close", None)
+    if callable(close):
         try:
-            resp = await client.get(url, headers={
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.9",
-            }, timeout=timeout)
-        finally:
-            close = getattr(client, "close", None)
-            if callable(close):
-                try:
-                    await close()
-                except Exception:
-                    pass
+            await close()
+        except Exception:
+            pass
+
+
+async def _fetch_html(url: str, *, timeout: int = FETCH_TIMEOUT,
+                      client=None) -> Optional[str]:
+    """统一 HTTP 入口（curl_cffi 指纹 + 代理，与全项目一致）。
+
+    `client` 传入时复用调用方的连接（整轮抓取共用），不传则临时建一个。
+    """
+    own = client is None
+    try:
+        if own:
+            client = new_client()
+        resp = await client.get(url, headers={
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+        }, timeout=timeout)
         if not resp or resp.status_code != 200:
             logger.debug("[hotmap] HTTP %s: %s", getattr(resp, "status_code", "?"), url)
             return None
@@ -348,10 +432,13 @@ async def _fetch_html(url: str, *, timeout: int = 30) -> Optional[str]:
     except Exception as e:
         logger.debug("[hotmap] 抓取失败 %s: %s", url, e)
         return None
+    finally:
+        if own and client is not None:
+            await close_client(client)
 
 
 async def fetch_top_entries(gender: str = "female", limit: int = 100,
-                            delay: float = DEFAULT_DELAY) -> list[tuple[str, str]]:
+                            delay: float = DEFAULT_DELAY, client=None) -> list[tuple[str, str]]:
     """逐页抓 top 榜，返回 [(slug, 类型)]，直到拿满 limit 或翻完。
 
     职业与模特混在同一页（见 parse_top_entries 说明），所以只翻 `/pornstars`
@@ -366,7 +453,7 @@ async def fetch_top_entries(gender: str = "female", limit: int = 100,
         url = base_url.format(gender=gender)
         if page > 1:
             url += f"&page={page}"
-        html = await _fetch_html(url)
+        html = await _fetch_html(url, client=client)
         if not html:
             break
         new_count = 0
@@ -394,14 +481,15 @@ async def fetch_top_slugs(gender: str = "female", limit: int = 100,
     return [s for s, _ in entries]
 
 
-async def fetch_profile(slug: str, list_type: str = "pornstar") -> Optional[dict]:
+async def fetch_profile(slug: str, list_type: str = "pornstar",
+                        client=None) -> Optional[dict]:
     """抓单个演员资料页。失败返回 None（由调用方计入失败数）。
 
     资料页路由跟着榜单走：职业榜用 `/pornstar/`，素人榜用 `/model/`。
     """
     route = "model" if list_type == "model" else "pornstar"
     url = f"https://www.pornhub.com/{route}/{slug}"
-    html = await _fetch_html(url)
+    html = await _fetch_html(url, client=client)
     if not html:
         return None
     return parse_profile(html)
@@ -442,6 +530,22 @@ async def _set_progress(data: dict) -> None:
         logger.debug("[hotmap] 写进度失败: %s", e)
     finally:
         await session.close()
+
+
+def _progress_age_sec(prog: dict) -> Optional[float]:
+    """距离上次进度更新过去了多少秒（取不到 updated_at 返回 None）。
+
+    用于看门狗：一轮抓取每 ≤3 秒就必须写一次心跳，
+    超过 `PROGRESS_STALE_SECONDS` 还没动静，基本可以断定它已经死了。
+    """
+    raw = (prog or {}).get("updated_at") or (prog or {}).get("started_at")
+    if not raw:
+        return None
+    try:
+        then = datetime.fromisoformat(str(raw))
+    except Exception:
+        return None
+    return (datetime.now() - then).total_seconds()
 
 
 async def get_meta(key: str = "last_run") -> Optional[dict]:
@@ -501,21 +605,51 @@ async def upsert_snapshot(session, *, snapshot_date: str, slug: str, name: str,
     row.performer_type = performer_type or row.performer_type
 
 
+async def _existing_today_slugs(snapshot_date: str, gender: str) -> set[str]:
+    """今天已经写过快照的 slug 集合（同日续抓用）。
+
+    一次查询、一个短会话：抓取主循环里再查会被 SQLite 写锁挡住。
+    """
+    from sqlalchemy import select
+    from app.db.pornhub_models import HotmapSnapshot
+
+    db = _db()
+    session = await db.get_session()
+    try:
+        rows = (await session.execute(
+            select(HotmapSnapshot.slug).where(
+                HotmapSnapshot.snapshot_date == snapshot_date,
+                HotmapSnapshot.gender == gender,
+            )
+        )).scalars().all()
+        return {str(s) for s in rows if s}
+    except Exception as e:  # 表还没建/库被锁 → 当作没抓过，退化成全量抓
+        logger.debug("[hotmap] 读今日已抓 slug 失败: %s", e)
+        return set()
+    finally:
+        await session.close()
+
+
 async def refresh_hotmap(gender: str = "female", limit: int = 100,
                          delay: float = DEFAULT_DELAY,
                          list_type: str = "both",
-                         concurrency: int = DEFAULT_CONCURRENCY) -> dict:
+                         concurrency: int = DEFAULT_CONCURRENCY,
+                         force: bool = False) -> dict:
     """抓一轮榜单并落库。限速 + 小并发；重复调用会被锁挡掉。
 
     榜单页里职业(`/pornstar/`)与模特(`/model/`)混排，一次抓全；
     每种类型各自从第 1 名开始计数（rank 是「该类型内」的名次）。
     `list_type` 仅为兼容旧调用保留。
 
-    🔴 2026-12-11：串行改小并发。
-      实测单个资料页 3~14s（PH 出网抖动），串行 100 人跑了 767s（7.7s/人），
-      抓 200 位要 26 分钟 —— 页面上就是「进度条十几分钟不动、像卡死」。
-      现在默认 4 路并发（每任务各自 sleep `delay`），写库仍在主协程串行，
-      SQLite 单写者不受影响；实测 200 位可压到 ~8 分钟。
+    🔴 2026-12-11（第一轮）：串行改 4 路并发。
+    🔴 2026-12-11（第二轮）：实测 4 路并发 200 位仍要 1158s（19 分钟 / ≈23s 一人，
+      而限速只有 1.2s）——「卡在抓取中」的体感没解决。改三件事：
+        · 整轮共用**一个** HTTP client（连接/TLS/指纹复用，不再每请求重建）；
+          并发 6，单请求 20s 超时 + 1 次重试；
+        · 进度每 3 秒心跳一次（不再只在"有人抓完"时才跳），带 in_flight / last_saved；
+        · 支持取消（`request_cancel()`）与 1 小时上限，绝不无限挂着。
+    🔴 同日续抓（`force=False`，默认）：今天已经有快照的 slug 直接跳过。
+      上次跑到 50/200 被中断，再点一次只补剩下的 150 —— 不必从头再等一遍。
     """
     if gender not in GENDERS:
         raise ValueError(f"gender 必须是 {GENDERS} 之一")
@@ -525,32 +659,82 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
     workers = max(1, min(8, int(concurrency or 1)))
 
     async with _refresh_lock:
+        global _active_cancel
+        _active_cancel = asyncio.Event()
+        cancel_ev = _active_cancel
+
         started = datetime.now()
         snapshot_date = _today()
         result = {
             "status": "ok", "gender": gender, "snapshot_date": snapshot_date,
             "list_type": "both", "requested": limit, "found": 0,
-            "saved": 0, "failed": 0, "by_type": {},
-            "concurrency": workers,
+            "saved": 0, "failed": 0, "skipped": 0, "by_type": {},
+            "concurrency": workers, "force": bool(force),
             "errors": [], "started_at": started.isoformat(timespec="seconds"),
             "finished_at": None,
         }
 
-        entries = await fetch_top_entries(gender, limit, delay)
+        client = new_client()
+        try:
+            entries = await fetch_top_entries(gender, limit, delay, client=client)
+        finally:
+            await close_client(client)
         result["found"] = len(entries)
         if not entries:
             result["status"] = "error"
             result["errors"].append("榜单页没有解析到任何 slug（可能被 Cloudflare 拦截或改版）")
             result["finished_at"] = datetime.now().isoformat(timespec="seconds")
             await _save_last_run(result)
+            _active_cancel = None
+            return result
+
+        # 名次先按**完整榜单**算好，再决定抓谁 —— 否则跳过已有的人会让名次整体前移。
+        type_counter = {"pornstar": 0, "model": 0}
+        ranked: list[tuple[str, str, int]] = []
+        for slug, ptype in entries:
+            type_counter[ptype] = type_counter.get(ptype, 0) + 1
+            ranked.append((slug, ptype, type_counter[ptype]))
+
+        if not force:
+            existing = await _existing_today_slugs(snapshot_date, gender)
+            if existing:
+                todo = [x for x in ranked if x[0] not in existing]
+                result["skipped"] = len(ranked) - len(todo)
+                ranked = todo
+                if result["skipped"]:
+                    logger.info("[hotmap] 同日续抓：跳过今天已抓过的 %s 位", result["skipped"])
+        result["todo"] = len(ranked)
+
+        # 今天已经全部抓过（同日续抓跳过所有）→ 直接收尾，别跑一趟空转
+        if not ranked:
+            result["status"] = "ok"
+            result["errors"].append(
+                f"今天这 {len(entries)} 位已经抓过了（跳过 {result['skipped']} 位）；"
+                "要重新刷新播放量请用「强制重抓」"
+            )
+            result["finished_at"] = datetime.now().isoformat(timespec="seconds")
+            result["elapsed_sec"] = 0
+            await _set_progress({
+                "running": False, "gender": gender, "requested": limit,
+                "found": len(entries), "todo": 0, "saved": 0, "failed": 0,
+                "skipped": result["skipped"], "by_type": {}, "eta_sec": 0,
+                "elapsed_sec": 0, "in_flight": 0,
+                "updated_at": result["finished_at"],
+            })
+            await _save_last_run(result)
+            _active_cancel = None
+            logger.info("[hotmap] 无需抓取：今天 %s 位都已有快照", len(entries))
             return result
 
         # 进度写进 hotmap_meta["progress"]：200 人要跑好几分钟，
         # 光靠"抓取完成后才更新 last_run"会让页面看起来一直没动静。
         progress = {
             "running": True, "gender": gender, "requested": limit,
-            "found": len(entries), "saved": 0, "failed": 0, "by_type": {},
+            "found": len(entries), "todo": len(ranked),
+            "saved": 0, "failed": 0, "by_type": {},
+            "skipped": result["skipped"],
             "concurrency": workers, "elapsed_sec": 0, "eta_sec": None,
+            "in_flight": 0, "last_saved": "",
             "started_at": result["started_at"],
             "updated_at": result["started_at"],
         }
@@ -559,40 +743,81 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
         db = _db()
         session = await db.get_session()
         sem = asyncio.Semaphore(workers)
-        type_counter = {"pornstar": 0, "model": 0}
         jobs: list[asyncio.Task] = []
         finished_all = False
+        cancelled = False
         last_write_at = 0.0
         last_write_n = 0
+        done_n = 0
+        # 已发出但还没回来的任务的 slug，用于进度条显示"正在抓谁"
+        running_slugs: dict[str, str] = {}
 
         async def _fetch_one(_slug: str, _ptype: str, _rank: int):
             """单个人：等并发额度 → 限速 sleep → 抓资料页。异常不外抛。"""
             async with sem:
+                if cancel_ev.is_set():
+                    return _rank, _slug, _ptype, None, True
                 await asyncio.sleep(delay)
                 try:
-                    prof = await fetch_profile(_slug, list_type=_ptype)
+                    prof = await fetch_profile(_slug, list_type=_ptype, client=client)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("[hotmap] %s 抓取异常: %s", _slug, exc)
                     prof = None
-                return _rank, _slug, _ptype, prof
+                return _rank, _slug, _ptype, prof, cancel_ev.is_set()
+
+        async def _write_progress(force: bool = False) -> None:
+            """把进度写进同一个 session（另开连接会被 SQLite 写锁挡住）。"""
+            nonlocal last_write_at, last_write_n
+            now = datetime.now()
+            elapsed = (now - started).total_seconds()
+            if not force and (done_n - last_write_n) < 1 and (elapsed - last_write_at) < 3:
+                return
+            remain = max(0, len(ranked) - done_n)
+            rate = done_n / elapsed if done_n and elapsed > 0 else 0
+            progress.update({
+                "saved": result["saved"], "failed": result["failed"],
+                "by_type": dict(result["by_type"]),
+                "elapsed_sec": int(elapsed),
+                "eta_sec": int(remain / rate) if rate > 0 else None,
+                "in_flight": progress.get("in_flight", 0),
+                "last_saved": progress.get("last_saved", ""),
+                "updated_at": now.isoformat(timespec="seconds"),
+            })
+            await _meta_set(session, "progress", progress)
+            await session.commit()
+            last_write_at = elapsed
+            last_write_n = done_n
 
         try:
-            for slug, ptype in entries:
-                type_counter[ptype] = type_counter.get(ptype, 0) + 1
-                jobs.append(asyncio.create_task(
-                    _fetch_one(slug, ptype, type_counter[ptype])
-                ))
+            for slug, ptype, rank in ranked:
+                jobs.append(asyncio.create_task(_fetch_one(slug, ptype, rank)))
+                running_slugs[slug] = ptype
 
             # asyncio.wait(FIRST_COMPLETED)：3.13+ 仍稳定，别用 as_completed（已弃用）
             pending = set(jobs)
-            done_n = 0
             while pending:
+                if cancel_ev.is_set():
+                    cancelled = True
+                    break
+                if (datetime.now() - started).total_seconds() > MAX_RUN_SECONDS:
+                    cancelled = True
+                    result["errors"].append(
+                        f"超过 {MAX_RUN_SECONDS // 60} 分钟上限，已自动收尾（已抓到的部分已保存）"
+                    )
+                    break
+
+                # timeout=3：没人抓完也要每 3 秒心跳一次，
+                # 否则单请求慢 20s 时页面上进度就是"十几秒不动"。
                 done, pending = await asyncio.wait(
-                    pending, return_when=asyncio.FIRST_COMPLETED,
+                    pending, return_when=asyncio.FIRST_COMPLETED, timeout=3,
                 )
                 for task in done:
-                    rank, slug, ptype, prof = task.result()
+                    rank, slug, ptype, prof, _cancelled = task.result()
+                    running_slugs.pop(slug, None)
                     done_n += 1
+                    # 因为取消而没来得及抓的，不算"失败"（否则停止后失败数会虚高）
+                    if _cancelled and not prof:
+                        continue
                     if not prof:
                         result["failed"] += 1
                         if len(result["errors"]) < 10:
@@ -609,28 +834,14 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
                         )
                         result["saved"] += 1
                         result["by_type"][ptype] = result["by_type"].get(ptype, 0) + 1
+                        progress["last_saved"] = prof.get("name") or slug
 
-                if done_n % 20 == 0:
+                if done and done_n % 20 == 0:
                     await session.commit()
 
-                # 进度：每 2 个或每 2 秒写一次（原来每 10 个、约 70 秒才跳一格）。
-                # ⚠️ 必须用**同一个 session** 写：抓取主事务里已有未提交的写，
-                # 另开连接写 meta 会被 SQLite 写锁挡住（之前进度停在 0 就是这个原因）。
-                now = datetime.now()
-                elapsed = (now - started).total_seconds()
-                if done_n != last_write_n and (done_n - last_write_n >= 2 or elapsed - last_write_at >= 2):
-                    remain = max(0, len(entries) - done_n)
-                    progress.update({
-                        "saved": result["saved"], "failed": result["failed"],
-                        "by_type": dict(result["by_type"]),
-                        "elapsed_sec": int(elapsed),
-                        "eta_sec": int(elapsed / done_n * remain) if done_n else None,
-                        "updated_at": now.isoformat(timespec="seconds"),
-                    })
-                    await _meta_set(session, "progress", progress)
-                    await session.commit()
-                    last_write_at = elapsed
-                    last_write_n = done_n
+                progress["in_flight"] = len(pending)
+                progress["current"] = list(running_slugs)[:3]
+                await _write_progress()
             await session.commit()
         except Exception as e:
             await session.rollback()
@@ -646,12 +857,15 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
                 await session.close()
             except BaseException:  # noqa: BLE001
                 pass
+            await close_client(client)
+            _active_cancel = None
             if not finished_all:
                 # 兜底：异常/取消时也别让 progress 永远停在 running=True，
                 # 否则前端会一直显示「抓取中」、按钮永久禁用。
                 progress.update({
                     "running": False, "saved": result["saved"],
                     "failed": result["failed"], "by_type": dict(result["by_type"]),
+                    "in_flight": 0, "current": [],
                     "updated_at": datetime.now().isoformat(timespec="seconds"),
                 })
                 try:
@@ -662,17 +876,24 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
         finished_all = True
         result["finished_at"] = datetime.now().isoformat(timespec="seconds")
         result["elapsed_sec"] = int((datetime.now() - started).total_seconds())
+        if cancelled:
+            result["cancelled"] = True
+            result["status"] = "cancelled"
         progress.update({
             "running": False, "saved": result["saved"], "failed": result["failed"],
             "by_type": dict(result["by_type"]), "eta_sec": 0,
+            "in_flight": 0, "current": [],
+            "skipped": result["skipped"], "todo": result["todo"],
             "elapsed_sec": result["elapsed_sec"],
+            "cancelled": cancelled,
             "updated_at": result["finished_at"],
         })
         await _set_progress(progress)
         await _save_last_run(result)
         logger.info(
-            "[hotmap] 完成 gender=%s saved=%s failed=%s 并发=%s 用时 %ss",
-            gender, result["saved"], result["failed"], workers, result["elapsed_sec"],
+            "[hotmap] 完成 gender=%s saved=%s failed=%s 并发=%s 取消=%s 用时 %ss",
+            gender, result["saved"], result["failed"], workers, cancelled,
+            result["elapsed_sec"],
         )
         return result
 
@@ -831,10 +1052,17 @@ async def get_status() -> dict:
         for d in dates:
             by_type[d["type"]] = by_type.get(d["type"], 0) + d["count"]
 
-        # 进度：进程重启会留下 running=true 的残留，用「抓取锁是否真的被占用」兜底
+        # 进度：进程重启会留下 running=true 的残留，用「抓取锁是否真的被占用」兜底；
+        # 另外再加一道「多久没更新」的看门狗 —— 协程挂死时锁仍然被占着，
+        # 只靠 locked() 判断会让前端永远停在「抓取中…」、按钮永久禁用。
         prog = await get_meta("progress") or {}
-        if prog.get("running") and not _refresh_lock.locked():
-            prog = {**prog, "running": False, "stale": True}
+        if prog.get("running"):
+            age = _progress_age_sec(prog)
+            if not _refresh_lock.locked():
+                prog = {**prog, "running": False, "stale": True, "stale_reason": "no_lock"}
+            elif age is not None and age > PROGRESS_STALE_SECONDS:
+                prog = {**prog, "running": False, "stale": True,
+                        "stale_reason": "no_progress", "stale_age_sec": int(age)}
 
         return {
             "total_rows": int(total),
@@ -844,6 +1072,7 @@ async def get_status() -> dict:
             "by_type": by_type,
             "type_labels": TYPE_LABELS,
             "progress": prog or None,
+            "progress_stale_seconds": PROGRESS_STALE_SECONDS,
             "last_run": await get_meta("last_run"),
         }
     finally:

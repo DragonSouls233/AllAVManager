@@ -88,11 +88,85 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/v1/pornhub/hotmap/status` | 有哪些日期、各多少条、最近一次抓取结果 |
-| GET | `/api/v1/pornhub/hotmap/board?mode=&gender=&window=` | 榜单数据（mode: rising/gems/celebs，window: 1d/7d/30d） |
-| POST | `/api/v1/pornhub/hotmap/refresh?gender=&limit=` | 后台抓一轮（limit ≤ 500） |
+| GET | `/api/v1/pornhub/hotmap/status` | 有哪些日期、各多少条、最近一次抓取结果（含 `progress` 心跳） |
+| GET | `/api/v1/pornhub/hotmap/board?mode=&gender=&window=&performer_type=` | 榜单数据（mode: rising/gems/celebs，window: 1d/7d/30d） |
+| POST | `/api/v1/pornhub/hotmap/refresh?gender=&limit=&force=` | 后台抓一轮（limit ≤ 500；`force=false` 时同日续抓） |
+| POST | `/api/v1/pornhub/hotmap/cancel` | 停止当前这一轮（协作式，已抓到的部分入库） |
 | GET | `/api/v1/pornhub/hotmap/performer/{slug}` | 单人播放量历史 |
 | POST | `/api/v1/pornhub/hotmap/import` | 导入 `{rows:[...]}`，兼容 hotmap.cam `data.json` |
+
+## 六-补、2026-12-11 第二轮：抓取卡死 / 窗口拉不出来 / 演员不存在
+
+用户实测两个现象：
+
+1. 榜单页「抓 200 位」点了之后长期停在「抓取中…」；
+2. `1 天 / 7 天 / 30 天` 三个窗口切过去常常一片空白；
+3. 从「影片库」点进影片详情、再点演员，弹「演员不存在」。
+
+### 1) 抓取为什么"卡住"，怎么修的
+
+日志实测：`[hotmap] 完成 saved=199 failed=1 用时 1158s` —— 200 位跑了 **19 分钟**
+（≈23s/人），而限速只有 1.2s/人。慢的不是并发数，是**每个请求都新建
+`AsyncHttpClient`**（连接池/TLS/指纹每次重来），再叠上 PH 页面本身 ~1.5MB。
+页面这边只在"有人抓完"时才写进度，单请求一慢，进度条就像死了。
+
+| 改动 | 效果 |
+|---|---|
+| 整轮共用一个 client（`new_client()` + `close_client()`），单请求 20s 超时 / 1 次重试 | 连接与 TLS 复用，去掉每请求固定开销 |
+| 并发 4 → 6 | 200 位从 19 分钟降到分钟级（视出口带宽） |
+| 进度**每 3 秒心跳**一次（`asyncio.wait(timeout=3)`），带 `in_flight` / `last_saved` / `current` | 页面不再"十几秒不动" |
+| `POST /hotmap/cancel` + 前端「停止抓取」按钮 | 不用等它跑完，可随时停；已抓到的部分照常入库 |
+| 1 小时硬上限（`MAX_RUN_SECONDS`） | 绝不无限挂着 |
+| 看门狗：`progress` 超过 300s 没更新 → `stale`，并自动发取消信号 | 「抓取中…」不会再永久禁用按钮 |
+| **同日续抓**（`force=false` 默认）：今天已有快照的 slug 直接跳过 | 上次跑到 50/200 被中断，再点一次只补剩下的 150 |
+| 名次先按完整榜单算好再过滤 | 续抓跳过前几位时，后面人的 `rank` 不会整体前移 |
+
+> 想要"重抓今天的播放量"就勾「强制重抓」（`force=true`），行为与以前一致。
+
+### 2) 1 天 / 7 天 / 30 天为什么空白
+
+`compute_board` 原先要求基线日**严格 ≤ 今天-N 天**。榜单不是每天都抓（实测库里
+只有 12-01/12-02/12-03，然后直接跳到 12-11），于是 1d/7d 找不到"昨天的快照"、
+30d 更是永远找不到 → 整榜空。
+
+现在：严格命中优先；**没有命中的时候退到已有快照里最接近的那一天**，并把真相放进
+`meta`：`baseline_date` / `effective_days` / `baseline_fallback` / `available_days` /
+`oldest_date`。前端在标题行写「基线 12-03（实际 8 天）」和一句琥珀色说明
+「库里只有 4 天快照，没有 1 天前的基线，已按 8 天计算」——
+**有数据，但不撒谎**。
+
+### 3) 档位空白的说明（遗珠 / 模特榜）
+
+新增 `meta.rank_max`（该身份榜本轮覆盖到的最大名次）。空状态不再只说"暂无数据"：
+
+- 遗珠要 251-500 位、本轮只到第 46 位 → 「这一轮只覆盖到第 46 位」+ 提示调大抓取量；
+- 「这一档空、别的档有数据」→ 直接给「看『头部』（50 位）」按钮，不用一格格试。
+
+### 4) 「演员不存在」的真正来源
+
+不是演员库坏了，是**影片 id 被当成演员 id 发了请求**。access log 抓到实锤：
+
+```
+15:44:32  GET /api/v1/pornhub/actors/761       200     ← 打开演员「Kandy Lux」
+15:44:34  GET /api/v1/pornhub/movies/77010     200     ← 从她的作品列表点开这部片
+15:44:34  GET /api/v1/pornhub/actors/77010     404     ← 同一次挂载里冒出来的
+```
+
+成因：`layouts/AdminLayout.vue` 的 keep-alive `exclude` 只在路径以 `/movie/`、
+`/play/`、`/actors/` 开头时才排除详情页；模块页路径是 `/pornhub/movies/:id`，
+条件永远不成立 ⇒ 演员详情页被缓存下来。它身上的
+`watch(() => route.params.id)` 没有校验"当前路由还是不是演员页"，于是跳去影片
+详情时被同一个 `:id` 参数触发，拿**影片 id** 去查演员表。
+
+修复：
+
+1. keep-alive 永久排除 `MovieDetail / Play / ActorDetail`（两个布局都改）；
+2. `views/pornhub/ActorDetail.vue` 的 watcher 加 `route.name` 守卫（与通用
+   `views/ActorDetail.vue`、`views/MovieDetail.vue` 已有的守卫一致）；
+3. 演员 id 只接受**正整数**：`MovieDetail` 的 `goActor()` 拿不到数字 id 时退回
+   「演员库按名字搜」（`/pornhub/actors?search=`，Actors.vue 已支持该参数）；
+4. 演员页 404 时给一张明确的空状态卡（「这个演员在 PORNHub 演员库里不存在，
+   可能已被合并/删除」+ 返回列表），不再是白屏 + 一句 toast。
 
 ## 七、演员主页 URL 整改（修「演员不存在」）
 
@@ -130,19 +204,27 @@
   `get_performer_history`、`import_rows`。
 - 前端：`vite build` 通过；Playwright mock API 渲染 110 块树图、抽屉、空状态、
   演员库修复对话框（截图见 `qa-browser-shots/hotmap-2026-12-01/`）。
+- 2026-12-11 第二轮：`tests/_scratch/check_hotmap_fix.py`（窗口回退 / 分档 / rank_max /
+  低基线过滤）与 `tests/_scratch/check_hotmap_refresh.py`（心跳 / 取消 / 同日续抓 /
+  名次不前移 / 看门狗）全通过；`vite build` 通过。
 
 ## 九、部署
 
-1. 后端 4 个文件覆盖到服务器并重启：`pornhub_models.py`、`pornhub_hotmap.py`、
-   `pornhub_actor_urlfix.py`、`pornhub_routes.py`。新表由 `ModuleDatabase.init()` 的
-   `create_all` 自动创建，无需手写迁移。
-2. 前端必须重新构建（`node node_modules/vite/bin/vite.js build --config vite.config.web.js`）
-   并复制产物到服务器 `static/`，浏览器硬刷新。
+1. 后端 2 个文件覆盖到服务器并重启：`app/services/pornhub_hotmap.py`、
+   `app/api/routes/pornhub_routes.py`（本轮改动）。
+   历史版本还涉及 `pornhub_models.py`、`pornhub_actor_urlfix.py`；
+   新表由 `ModuleDatabase.init()` 的 `create_all` 自动创建，无需手写迁移。
+2. 前端必须重新构建（`node node_modules/vite/bin/vite.js build --config vite.config.web.js`，
+   产物直接落在 `MDCX-Server/static/`）并复制到服务器 `static/`，浏览器硬刷新。
 3. 首次进榜单页先抓一次建基线；第二天再抓一次才有增速。
 
 ## 十、已知限制
 
 - 榜单只覆盖 PornHub 官方 `/pornstar/{slug}` 路由；只在 `/model/` 下的素人/自上传
   演员不会出现在 top 榜（它们本来也不进官方榜单）。
-- 抓取是**串行**的，500 人约 15 分钟；期间页面其它功能不受影响（后台任务）。
+- 抓取是**6 路并发 + 1.2s 限速**的（整轮复用连接）；耗时主要取决于出口带宽与 PH
+  出网抖动，500 位分钟级到十几分钟不等。期间页面其它功能不受影响（后台任务），
+  且可随时「停止抓取」。
+- 窗口（1d/7d/30d）在快照不足时会退到最近可用基线，`meta.effective_days` 才是
+  真实对比天数；要严格 1/7/30 天，就得每天抓一次。
 - `data.json` 导入不带头像/国家，只有 slug/name/views/rank。

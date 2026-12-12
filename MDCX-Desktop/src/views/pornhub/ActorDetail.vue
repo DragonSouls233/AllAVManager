@@ -9,6 +9,20 @@
       原先是「左列头像 + 右列 el-descriptions 边框表」，边框表在暗色下留白很重、
       字段一多就两列挤成一团；换成一行读数 + 右栏资料表后，信息一条没少。
     -->
+    <el-result
+      v-if="!loading && !actor"
+      icon="warning"
+      :title="notFound ? '这个演员在 PORNHub 演员库里不存在' : '演员资料加载失败'"
+      :sub-title="notFound
+        ? `演员 ID ${route.params.id} 没有对应记录（可能已被合并/删除，或链接里的 ID 不是演员 ID）。可以回演员库按名字搜。`
+        : '服务器繁忙或请求超时，请稍后重试。'"
+    >
+      <template #extra>
+        <el-button type="primary" @click="goBack">返回演员列表</el-button>
+        <el-button v-if="!notFound" @click="reload">重新加载</el-button>
+      </template>
+    </el-result>
+
     <EntityHero
       v-if="actor"
       :name="actor.name"
@@ -79,6 +93,9 @@ const movies = ref([])
 const loading = ref(true)
 const scraping = ref(false)
 const downloadingAvatar = ref(false)
+// 404（演员不存在）与"网络/服务错误"要分开：前者给一句明确的解释，别只弹 toast
+const notFound = ref(false)
+const loadError = ref(false)
 
 function goBack() { router.push('/pornhub/actors') }
 function goMovieDetail(id) { router.push(`/pornhub/movies/${id}`) }
@@ -170,22 +187,46 @@ function goCostar (p) {
 }
 
 async function loadActorData(id) {
-  if (!id) return
+  if (!id || !Number.isFinite(id) || id <= 0) {
+    loading.value = false
+    notFound.value = true
+    return
+  }
   loading.value = true
+  notFound.value = false
+  loadError.value = false
+  actor.value = null
+  movies.value = []
   try {
     actor.value = await store.loadActorDetail(id)
     const res = await getPornhubActorMovies(id)
     movies.value = res?.movies || []
     loadCostars(id)
+  } catch (e) {
+    // 404 = 这个 id 不在 pornhub 演员表里（历史 bug：影片 id 被当成演员 id 请求）
+    actor.value = null
+    if (e?.response?.status === 404) notFound.value = true
+    else loadError.value = true
   } finally {
     loading.value = false
   }
 }
 
+function reload() { loadActorData(Number(route.params.id)) }
+
 onMounted(() => loadActorData(Number(route.params.id)))
 
-// 修复：从演员 A 点进演员 B 时，路由参数变化但组件复用，需重新加载
-watch(() => route.params.id, (newId) => loadActorData(Number(newId)))
+// 修复：从演员 A 点进演员 B 时，路由参数变化但组件复用，需重新加载。
+// 🔴 必须校验"当前路由真的是演员详情页"：keep-alive 下组件切走后仍存活，
+//    route.params.id 会被 /pornhub/movies/:id 改写，于是拿**影片 id** 去请求
+//    /pornhub/actors/{movieId} → 404「演员不存在」（用户实测时报的就是这个）。
+watch(
+  () => route.params.id,
+  (newId) => {
+    if (route.name !== 'PornhubActorDetail') return
+    loadActorData(Number(newId))
+  },
+)
 </script>
 
 <style scoped>

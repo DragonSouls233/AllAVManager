@@ -926,13 +926,10 @@ import { useAvatarScrapeStore } from '@/stores/avatarScrape'
 const route = useRoute()
 const router = useRouter()
 
-const excludeCache = computed(() => {
-  const p = route.path
-  if (p.startsWith('/movie/') || p.startsWith('/play/') || p.startsWith('/actors/')) {
-    return ['MovieDetail', 'Play', 'ActorDetail']
-  }
-  return []
-})
+// 详情页（影片/播放/演员）一律不缓存：它们的 `route.params.id` 会被其它页面
+// 的同参数路由改写，缓存下来的 watcher 会拿「新页面的 id」请求「旧页面的接口」，
+// 典型症状是看完演员 A 再点开影片 B 时冒出 `GET /pornhub/actors/{影片id}` → 404「演员不存在」。
+const excludeCache = ['MovieDetail', 'Play', 'ActorDetail']
 
 const globalSearchVisible = ref(false)
 const globalSearchKeyword = ref('')

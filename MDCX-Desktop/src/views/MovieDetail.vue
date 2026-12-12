@@ -115,7 +115,7 @@
             <dt>演员</dt>
             <dd>
               <div class="actor-chips">
-                <span v-for="a in actorList" :key="a.id || a" class="actor-link link-val" @click="goActor(a.id || a)">{{ a.name || a }}</span>
+                <span v-for="a in actorList" :key="a.id || a" class="actor-link link-val" @click="goActor(a.id, a.name)">{{ a.name || a }}</span>
                 <span v-if="!actorList.length">-</span>
               </div>
             </dd>
@@ -618,10 +618,22 @@ const play = () => {
     router.push(`/play/${movieId.value}`)
   }
 }
-const goActor = (id) => {
-  if (!id) return
-  const name = moduleType.value
-  router.push(`/${name}/actors/${id}`)
+/**
+ * 跳演员详情：**只有拿到合法数字 id 才跳详情页**。
+ *
+ * 后端的 `movies.actor` 是逗号分隔的名字串，`actor_ids` 可能缺失；
+ * 之前把名字当成 id 塞进 `/pornhub/actors/{name}` → 404/422「演员不存在」。
+ * 拿不到 id 时退回「演员库里按名字搜」，用户总能找到人。
+ */
+const goActor = (id, name) => {
+  const num = Number(id)
+  if (Number.isFinite(num) && num > 0) {
+    router.push(`/${moduleType.value}/actors/${num}`)
+    return
+  }
+  const kw = String(name || (typeof id === 'string' ? id : '') || '').trim()
+  if (!kw) return
+  router.push(`/${moduleType.value}/actors?search=${encodeURIComponent(kw)}`)
 }
 const goActorSearch = (name) => {
   if (!name) return
