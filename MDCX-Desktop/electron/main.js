@@ -17,15 +17,13 @@ let isQuiting = false
 
 const isDev = process.env.NODE_ENV === 'development'
 
-// ===== 命令行开关（保留原有 GPU 兼容性修复）=====
-app.disableHardwareAcceleration()
+// ===== 命令行开关 =====
+// 2026-12-14: 移除激进的 GPU 开关组。
+// 原组合 disableHardwareAcceleration + disable-gpu + in-process-gpu 等在新 Windows
+// build 26300 (26H2) 上会让 Chromium GPU 初始化触发断言崩溃 (0x80000003, 零日志秒退)。
+// 改用 Electron 默认策略：GPU 不可用时 Chromium 会自动降级到 SwiftShader 软件渲染。
+// 仅保留 no-sandbox（应用需要它运行 mpv 等子进程）。
 app.commandLine.appendSwitch('no-sandbox')
-app.commandLine.appendSwitch('disable-gpu')
-app.commandLine.appendSwitch('disable-gpu-sandbox')
-app.commandLine.appendSwitch('disable-gpu-compositing')
-app.commandLine.appendSwitch('disable-gpu-rasterization')
-app.commandLine.appendSwitch('in-process-gpu')
-app.commandLine.appendSwitch('disable-features', 'VizDisplayCompositor')
 
 // ===== 日志 =====
 function writeLog(message) {
