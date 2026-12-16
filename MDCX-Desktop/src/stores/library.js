@@ -13,6 +13,7 @@ export const MODULES = [
 ]
 
 const STORAGE_KEY = 'mdcx_desktop_module'
+const VIEW_KEY = 'mdcx_desktop_view'
 
 export const useLibraryStore = defineStore('library', {
   state: () => ({
@@ -22,12 +23,22 @@ export const useLibraryStore = defineStore('library', {
     enabledModules: {},
     /** 全局搜索关键词（顶栏输入，影片库消费） */
     keyword: '',
-    /** 进入影片库时携带的维度筛选（类别/系列/演员 → Library） */
+    /** 影片库视图密度：comfortable（默认大图）/ compact（紧凑小图） */
+    viewMode: localStorage.getItem(VIEW_KEY) || 'comfortable',
+    /** 进入影片库时携带的维度筛选（类别/系列/演员 + 高级筛选 → Library） */
     filter: {
       genre: '',
       series: '',
       actor: '',
-      sort: '-release_date'
+      sort: '-release_date',
+      // 高级筛选：值统一用 1 / '' 表示「开启 / 关闭」，直接对齐 /jav/movies 参数
+      is_hd_uncensored: '',   // 仅 LTX 高清无码
+      is_uncensored: '',      // 仅无码
+      is_chinese: '',         // 仅中字
+      no_chinese: '',         // 仅没中文（/jav/movies 独有参数 no_chinese=1）
+      subtitle_state: '',     // has=有字幕 / none=无字幕
+      info_state: '',         // complete=信息全 / incomplete=信息不全
+      solo: ''                // 仅单人作品
     }
   }),
 
@@ -41,7 +52,15 @@ export const useLibraryStore = defineStore('library', {
       return (MODULES.find(m => m.key === state.currentModule) || {}).label || state.currentModule
     },
     hasFilter(state) {
-      return !!(state.filter.genre || state.filter.series || state.filter.actor)
+      const f = state.filter
+      return !!(f.genre || f.series || f.actor || f.is_hd_uncensored || f.is_uncensored ||
+        f.is_chinese || f.no_chinese || f.subtitle_state || f.info_state || f.solo)
+    },
+    /** 高级筛选生效项数量（用于「筛选」按钮角标） */
+    advancedFilterCount(state) {
+      const f = state.filter
+      return [f.is_hd_uncensored, f.is_uncensored, f.is_chinese, f.no_chinese, f.subtitle_state,
+        f.info_state, f.solo].filter(v => v !== '' && v != null).length
     }
   },
 
@@ -59,11 +78,20 @@ export const useLibraryStore = defineStore('library', {
     },
 
     clearFilter() {
-      this.filter = { genre: '', series: '', actor: '', sort: this.filter.sort }
+      this.filter = {
+        genre: '', series: '', actor: '', sort: this.filter.sort,
+        is_hd_uncensored: '', is_uncensored: '', is_chinese: '', no_chinese: '',
+        subtitle_state: '', info_state: '', solo: ''
+      }
     },
 
     setKeyword(kw) {
       this.keyword = kw || ''
+    },
+
+    setViewMode(mode) {
+      this.viewMode = mode === 'compact' ? 'compact' : 'comfortable'
+      localStorage.setItem(VIEW_KEY, this.viewMode)
     },
 
     async loadModules() {

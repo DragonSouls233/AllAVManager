@@ -60,6 +60,53 @@ const artplayerRef = ref(null)
 let art = null
 let hls = null
 
+// ===== 字幕样式（持久化，玩家可在设置面板实时调整）=====
+const SUB_STYLE_KEY = 'mdcx_subtitle_style'
+const SUB_SIZE_OPTIONS = [
+  { html: '小', value: '22px' },
+  { html: '中', value: '28px' },
+  { html: '大', value: '36px' },
+  { html: '特大', value: '46px' },
+]
+const SUB_STROKE_OPTIONS = [
+  { html: '细', value: '1px' },
+  { html: '中', value: '2px' },
+  { html: '粗', value: '3.5px' },
+]
+const SUB_COLOR_OPTIONS = [
+  { html: '纯白', value: '#ffffff' },
+  { html: '米黄', value: '#ffe9a8' },
+  { html: '青绿', value: '#a8f0d8' },
+]
+
+const loadSubStyle = () => {
+  try {
+    return Object.assign(
+      { size: '28px', stroke: '2px', color: '#ffffff' },
+      JSON.parse(localStorage.getItem(SUB_STYLE_KEY) || '{}')
+    )
+  } catch {
+    return { size: '28px', stroke: '2px', color: '#ffffff' }
+  }
+}
+const subStyle = ref(loadSubStyle())
+const saveSubStyle = () => {
+  try { localStorage.setItem(SUB_STYLE_KEY, JSON.stringify(subStyle.value)) } catch { /* 隐私模式忽略 */ }
+}
+// 生成 Artplayer subtitle.style（text-shadow 实现描边，兼容 artplayer 渲染）
+const getSubtitleStyle = () => ({
+  color: subStyle.value.color,
+  'font-size': subStyle.value.size,
+  'text-shadow': `0 0 ${subStyle.value.stroke} #000, 0 1px ${subStyle.value.stroke} #000, 1px 0 ${subStyle.value.stroke} #000, -1px 0 ${subStyle.value.stroke} #000`,
+})
+// 实时应用到当前字幕，不重建播放器
+const applySubtitleStyle = () => {
+  saveSubStyle()
+  if (art && art.subtitle) {
+    try { art.subtitle.style = getSubtitleStyle() } catch { /* 字幕未就绪时忽略 */ }
+  }
+}
+
 const formatTime = (sec) => {
   if (sec == null || isNaN(sec)) return '--:--'
   const h = Math.floor(sec / 3600)
@@ -120,6 +167,40 @@ const buildSettings = () => {
       ],
       onSelect(item) {
         switchQuality(item.value)
+        return item.html
+      },
+    })
+  }
+
+  // 字幕样式（字号 / 描边 / 颜色）——仅在外挂字幕加载时显示
+  if (props.subtitleUrl) {
+    items.push({
+      html: '字幕字号',
+      tooltip: '字幕大小',
+      selector: SUB_SIZE_OPTIONS.map(o => ({ ...o, default: o.value === subStyle.value.size })),
+      onSelect(item) {
+        subStyle.value.size = item.value
+        applySubtitleStyle()
+        return item.html
+      },
+    })
+    items.push({
+      html: '字幕描边',
+      tooltip: '描边粗细',
+      selector: SUB_STROKE_OPTIONS.map(o => ({ ...o, default: o.value === subStyle.value.stroke })),
+      onSelect(item) {
+        subStyle.value.stroke = item.value
+        applySubtitleStyle()
+        return item.html
+      },
+    })
+    items.push({
+      html: '字幕颜色',
+      tooltip: '字体颜色',
+      selector: SUB_COLOR_OPTIONS.map(o => ({ ...o, default: o.value === subStyle.value.color })),
+      onSelect(item) {
+        subStyle.value.color = item.value
+        applySubtitleStyle()
         return item.html
       },
     })
@@ -264,7 +345,7 @@ const initArtplayer = (videoUrl) => {
       url: props.subtitleUrl,
       type: props.subtitleType,
       encoding: 'utf-8',
-      style: { color: '#fff' },
+      style: getSubtitleStyle(),
     }
   }
 
@@ -353,14 +434,15 @@ watch(
       url,
       type: props.subtitleType || 'srt',
       encoding: 'utf-8',
-      style: { color: '#fff' },
+      style: getSubtitleStyle(),
     }
   }
 )
 
-// v3.5: 监听音轨/画质列表变化，更新设置菜单
+// v3.5: 监听音轨/画质/字幕URL变化，更新设置菜单
+// 字幕异步加载：URL 到位后才需要显示「字幕样式」菜单项，故一并监听
 watch(
-  [() => props.audioTracks, () => props.qualities],
+  [() => props.audioTracks, () => props.qualities, () => props.subtitleUrl],
   () => {
     if (art) {
       art.setting.show = false

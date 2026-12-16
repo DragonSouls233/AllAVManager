@@ -10,20 +10,39 @@
     @mouseenter="onHover"
     @contextmenu.prevent="onContextMenu"
   >
-    <div class="poster-frame">
-      <img
-        v-if="cover && !failed"
-        v-cover-fit="COVER_AR.poster"
-        :src="cover"
-        :alt="title"
-        loading="lazy"
-        decoding="async"
-        @error="failed = true"
-      />
-      <div v-else class="poster-fallback">
-        <el-icon><Picture /></el-icon>
-      </div>
-      <span v-if="movie.code" class="poster-code">{{ movie.code }}</span>
+    <div class="poster-frame" :class="{ 'is-number-only': isNumberOnly }">
+      <!-- 海报纯净模式（仅番号）：不加载任何封面图，对齐 Web 的 posterMode=number_only -->
+      <template v-if="isNumberOnly">
+        <div class="poster-only-code">{{ movie.code || '未知番号' }}</div>
+        <div class="poster-only-hint">MDCX</div>
+      </template>
+      <template v-else>
+        <img
+          v-if="cover && !failed"
+          v-cover-fit="COVER_AR.poster"
+          :src="cover"
+          :alt="title"
+          loading="lazy"
+          decoding="async"
+          :class="{ 'is-mosaic': isMosaic }"
+          @error="failed = true"
+        />
+        <div v-else class="poster-fallback">
+          <el-icon><Picture /></el-icon>
+        </div>
+        <span v-if="movie.code" class="poster-code">{{ movie.code }}</span>
+        <!-- 版本徽标：与 Web MovieCard 同源 getMovieVersionBadges
+             （LTX 高清无码 / 中文高清无码 / 无码 / 中文 / 4K / 破解 / 字幕 / 无字幕） -->
+        <div v-if="versionBadges.length" class="poster-vbadges">
+          <span
+            v-for="b in versionBadges"
+            :key="b.text"
+            class="poster-vbadge"
+            :class="`v-${b.type}`"
+          >{{ b.text }}</span>
+        </div>
+      </template>
+
       <!-- 三态角标 + 续播进度条（数据来自 enrichStatus 批量查询） -->
       <span v-if="badge" class="poster-badge" :class="`pb-${badge.key}`">{{ badge.label }}</span>
       <div v-if="progressPct > 0" class="poster-progress" :title="progressTip">
@@ -31,7 +50,7 @@
       </div>
       <!-- 桌面端悬停播放按钮：直连原生 mpv -->
       <button
-        v-if="isDesktop"
+        v-if="isDesktop && !isNumberOnly"
         class="poster-play"
         type="button"
         title="用原生播放器播放"
@@ -50,9 +69,10 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { Picture } from '@element-plus/icons-vue'
-import { getCoverSrc } from '@/utils/media'
+import { getCoverSrc, getMovieVersionBadges } from '@/utils/media'
 import { isDesktop } from '@/config/flavor'
 import { useLibraryStore } from '@/stores/library'
+import { useUiStore } from '@/stores/ui'
 import { showPosterMenu } from '@/utils/posterMenu'
 import { preloadNeighbors } from '@/utils/preload'
 import { vCoverFit, COVER_AR } from '@/utils/coverFit'
@@ -63,6 +83,10 @@ const props = defineProps({
 
 const emit = defineEmits(['open', 'play'])
 const lib = useLibraryStore()
+// 海报模式（完整/马赛克/仅番号）与 Web 共用同一份持久化设置（stores/ui.js）
+const ui = useUiStore()
+const isMosaic = computed(() => ui.posterMode === 'mosaic')
+const isNumberOnly = computed(() => ui.posterMode === 'number_only')
 
 // 所属模块：优先影片自带，否则取当前浏览模块
 const moduleName = computed(
@@ -87,8 +111,16 @@ const sub = computed(() => {
   else if (props.movie.created_at) parts.push(String(props.movie.created_at).slice(0, 10))
   if (props.movie.rating) parts.push(`★ ${props.movie.rating}`)
   if (props.movie.studio) parts.push(props.movie.studio)
+  // 精简接口（/jav/movies 等）没有日期/评分/厂牌时，用演员名兜底，别让副信息行空着
+  if (!parts.length) {
+    const actor = String(props.movie.actor || '').split(',')[0].trim()
+    if (actor) parts.push(actor)
+  }
   return parts.join(' · ')
 })
+
+// ---- 版本徽标（LTX / 中文 / 无码 / 4K / 破解 / 字幕 / 无字幕）----
+const versionBadges = computed(() => getMovieVersionBadges(props.movie))
 
 // ---- 三态角标 ----
 const viewStatus = computed(() => props.movie._view_status || props.movie.view_status || '')
@@ -119,6 +151,69 @@ const progressTip = computed(() => {
 .poster-frame {
   position: relative;
 }
+
+/* 仅番号纯净模式 */
+.poster-frame.is-number-only {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: linear-gradient(160deg, var(--cinema-2), var(--cinema-1));
+}
+.poster-only-code {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: var(--text-1);
+  text-align: center;
+  padding: 0 8px;
+  word-break: break-all;
+}
+.poster-only-hint {
+  font-size: 10px;
+  letter-spacing: 2px;
+  color: var(--text-3);
+}
+
+/* 马赛克模式 */
+.poster-frame img.is-mosaic {
+  filter: blur(10px) saturate(1.15);
+  transform: scale(1.1);
+}
+
+/* 版本徽标：左上角，让开右上角的三态角标 */
+.poster-vbadges {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  max-width: calc(100% - 46px);
+  pointer-events: none;
+}
+.poster-vbadge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(11, 14, 20, 0.72);
+  backdrop-filter: blur(4px);
+  white-space: nowrap;
+}
+.poster-vbadge.v-hd { background: rgba(0, 163, 255, 0.92); color: #041018; }
+.poster-vbadge.v-chinese,
+.poster-vbadge.v-leak { background: rgba(255, 77, 79, 0.92); }
+.poster-vbadge.v-uc,
+.poster-vbadge.v-uncensored { background: rgba(250, 140, 22, 0.94); }
+.poster-vbadge.v-4k { background: rgba(82, 196, 26, 0.92); color: #071a04; }
+.poster-vbadge.v-sub { background: rgba(114, 46, 209, 0.92); }
+.poster-vbadge.v-nosub { background: rgba(96, 103, 114, 0.92); }
 
 /* 桌面端悬停播放：中央圆形按钮，hover 海报时浮现 */
 .poster-play {

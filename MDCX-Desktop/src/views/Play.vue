@@ -117,7 +117,7 @@
           </div>
           <div class="detail-item" v-if="movie.series">
             <span class="detail-label">系列</span>
-            <span class="detail-value">{{ movie.series }}</span>
+            <span class="detail-value series-link" @click="goSeriesLibrary(movie.series)">{{ movie.series }}</span>
           </div>
           <div class="detail-item detail-item--full" v-if="genreList.length">
             <span class="detail-label">标签</span>
@@ -778,6 +778,7 @@ import {
 import EmptyState from '@/components/EmptyState.vue'
 import ConnectionStatus from '@/components/ConnectionStatus.vue'
 import ShortcutHelp from '@/components/ShortcutHelp.vue'
+import { useLibraryStore } from '@/stores/library'
 import { getServerBaseUrl, getSubtitleFileUrl, resolveCoverSrc } from '@/utils/media'
 import { getModulePlayInfo, getModulePlayUrl } from '@/utils/play'
 
@@ -826,6 +827,16 @@ const genreList = computed(() => {
 const actorList = computed(() => movie.value?.actors || [])
 const goActorDetail = (id) => {
   if (id) router.push(`/actors/${id}`)
+}
+
+// 系列 → 影片库筛选（复用 library store，跳到对应模块的影片库按系列名过滤）
+const libraryStore = useLibraryStore()
+const goSeriesLibrary = (seriesName) => {
+  if (!seriesName) return
+  const mod = currentModule.value || 'jav'
+  libraryStore.setModule(mod)
+  libraryStore.applyFilter({ genre: '', actor: '', series: seriesName })
+  router.push('/library')
 }
 
 // 章节
@@ -1427,6 +1438,16 @@ const loadVideo = async () => {
 const onPlayerReady = (a) => {
   art = a
   startRecording()
+  // 播放速度记忆：恢复上次倍速，并在用户调整时保存（Artplayer 原生 playbackRate 控件）
+  try {
+    const savedRate = Number(localStorage.getItem('mdcx_playback_rate'))
+    if (savedRate > 0 && savedRate !== 1 && a.video) a.video.playbackRate = savedRate
+    if (a.video) {
+      a.video.addEventListener('ratechange', () => {
+        try { localStorage.setItem('mdcx_playback_rate', String(a.video.playbackRate)) } catch { /* 忽略 */ }
+      })
+    }
+  } catch { /* 隐私模式忽略 */ }
 }
 
 // 组件 @error：播放失败（含 HLS 致命错误）→ 先尝试 avm 转封装兼容层，再走重连态
@@ -2259,6 +2280,14 @@ onUnmounted(() => {
 .actor-chip:hover {
   transform: translateY(-1px);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+.series-link {
+  cursor: pointer;
+  color: var(--brand, #2396ef);
+}
+.series-link:hover {
+  text-decoration: underline;
 }
 
 .rating-block {
