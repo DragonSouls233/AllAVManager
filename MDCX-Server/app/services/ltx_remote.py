@@ -263,13 +263,29 @@ class LtxClient:
                 )
                 time.sleep(wait)
                 continue  # 复用已建立的会话，不触发 1 次/分钟握手限流
-            if r.status_code == 428 or r.status_code in RETRY_STATUS:
-                last = LtxRemoteError("HTTP %s（%s）" % (
-                    r.status_code, "会话失效" if r.status_code == 428 else "临时故障"))
-                # 会话可能失效 → 丢弃并重建，退避后重试
+            if r.status_code == 428:
+                # 只有 428 才代表会话失效：丢弃会话重建（握手 1 次/分钟限流，别多触发）
+                last = LtxRemoteError("HTTP 428（会话失效）")
                 self.sid = None
                 self._key = None
                 time.sleep(min(2 ** attempt, 8))
+                continue
+            if r.status_code in RETRY_STATUS:
+                # 🔴 2026-12-16：429/5xx 是服务端临时故障，会话仍有效。
+                #   旧实现与 428 共用分支把 sid/key 一并清空 ⇒ 每次抖动都触发
+                #   重新握手（1 次/分钟限流）→ 被 429 拒绝 → 再次清会话，雪崩。
+                #   保留会话，按 Retry-After / 指数退避重试。
+                try:
+                    ra = int((r.headers.get("Retry-After") or "0").strip())
+                except Exception:  # noqa: BLE001
+                    ra = 0
+                wait = min(ra or (2 ** attempt), 15)
+                last = LtxRemoteError("HTTP %s（临时故障）" % r.status_code)
+                logger.warning(
+                    "[ltx] 请求 %s HTTP %s（临时故障），%ss 后重试 %d/8（保持会话）",
+                    path, r.status_code, wait, attempt + 1,
+                )
+                time.sleep(wait)
                 continue
             if ct == "application/vnd.ltx.encrypted+json":
                 env = r.json()

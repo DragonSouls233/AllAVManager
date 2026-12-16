@@ -292,6 +292,21 @@ class FaceCropper:
                 # 缩放到目标尺寸
                 cropped = cropped.resize(target_size, Image.Resampling.LANCZOS)
 
+                # 🔴 JPEG 不支持 LA/P/PA/RGBA 等带透明通道模式：
+                #   服务器日志 `cannot write mode LA as JPEG` / `mode P as JPEG`
+                #   （2026-12-07 actor_284_raw.jpg / actor_2736_raw.jpg）。
+                #   先合成到白底 RGB 再保存。
+                if cropped.mode != "RGB":
+                    if cropped.mode in ("RGBA", "LA", "PA") or (
+                        cropped.mode == "P" and "transparency" in cropped.info
+                    ):
+                        bg = Image.new("RGB", cropped.size, (255, 255, 255))
+                        rgba = cropped.convert("RGBA")
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        cropped = bg
+                    else:
+                        cropped = cropped.convert("RGB")
+
                 # 保存
                 output_path = Path(output_path)
                 output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -2059,22 +2059,32 @@ async def get_jav_cover_file(movie_id: int, decrypt: int = Query(0, description=
     )
 
     def _resp(path, media_type, cache=True):
-        """返回本地文件；decrypt=1 时先读入内存做 XOR 解密再返回"""
+        """返回本地文件（整文件读入内存一次返回）。
+
+        🔴 2026-12-16：不再用 FileResponse 按 stat size 流式发送——封面很小，
+        并发重写 / 网络盘抖动时实际可读字节会少于声明的 Content-Length，
+        uvicorn 必抛 RuntimeError("Response content shorter than Content-Length")
+        （日志实测 GET /api/v1/jav/movies/10159/cover/file）。
+        按实际读到的字节构造 Response，Content-Length 恒等于 body 长度。
+        """
+        try:
+            data = _Path(path).read_bytes()
+        except OSError:
+            return Response(status_code=404)
+        if not data:
+            return Response(status_code=404)
         if decrypt:
             try:
                 from app.utils.media_helpers import maybe_decrypt_javdb_image
-                data = maybe_decrypt_javdb_image(_Path(path).read_bytes())
-                return Response(
-                    content=data,
-                    media_type="image/jpeg",
-                    headers={"Cache-Control": "no-cache"},
-                )
+                data = maybe_decrypt_javdb_image(data)
+                media_type = "image/jpeg"
             except Exception:
                 pass
-        return FileResponse(
-            str(path),
+        cache_value = "no-cache" if (decrypt or not cache) else "public, max-age=86400"
+        return Response(
+            content=data,
             media_type=media_type,
-            headers={"Cache-Control": "public, max-age=86400"} if cache else {"Cache-Control": "no-cache"},
+            headers={"Cache-Control": cache_value},
         )
 
     db = get_jav_db()

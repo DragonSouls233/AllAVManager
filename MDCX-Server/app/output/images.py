@@ -31,6 +31,16 @@ _IMAGE_MAGIC: tuple[bytes, ...] = (
 )
 _MIN_IMAGE_BYTES = 128        # 小于此值不可能是有效图片（防 0 字节 / 截断）
 
+# AVIF/HEIF（ISOBMFF 容器）：`....ftypavif` / `ftypavis` / `ftypheic` ...
+# 2026-12-16：服务器日志 228 条「下载内容不是有效图片」全是 `\x00\x00\x00\x1cftyp`
+# 开头的 AVIF —— PH CDN 在请求头 Accept 含 image/avif（Chrome 指纹默认带）时
+# 就回 AVIF，而原魔数只认 JPEG/PNG/GIF/BMP/WEBP ⇒ 缩略图整批被丢弃。
+_AVIF_BRANDS = {b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"}
+
+
+def _is_avif(head: bytes) -> bool:
+    return len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in _AVIF_BRANDS
+
 
 def _looks_like_image(content: bytes) -> bool:
     """校验内容是否像一张真实图片（魔数 + 最小长度）。"""
@@ -41,7 +51,27 @@ def _looks_like_image(content: bytes) -> bool:
     # WEBP: "RIFF" + <4字节长度> + "WEBP"
     if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
         return True
+    if _is_avif(content[:16]):
+        return True
     return False
+
+
+def _transcode_avif_to_jpeg(content: bytes) -> Optional[bytes]:
+    """AVIF/HEIF → JPEG（落盘文件名是 .jpg，必须存真 JPEG）。
+
+    非 AVIF 原样返回；转换失败返回 None（调用方按无效图片处理）。
+    """
+    if not content or not _is_avif(content[:16]):
+        return content
+    try:
+        with Image.open(BytesIO(content)) as im:
+            rgb = im.convert("RGB") if im.mode != "RGB" else im
+            buf = BytesIO()
+            rgb.save(buf, format="JPEG", quality=90)
+            return buf.getvalue()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("AVIF 转 JPEG 失败（%s）: %s", type(e).__name__, e)
+        return None
 
 
 def _atomic_write_bytes(path: Path, content: bytes) -> None:
@@ -191,7 +221,9 @@ class ImageProcessor:
         
         async with self._semaphore:
             try:
-                headers = {}
+                headers = {
+                    "Accept": "image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.5",
+                }
                 if referer:
                     headers["Referer"] = referer
                 
@@ -208,9 +240,11 @@ class ImageProcessor:
                 # JavDB CDN 图片可能被 XOR 混淆（key=首字节），写盘前解密还原 JPEG
                 from app.utils.media_helpers import maybe_decrypt_javdb_image
                 content = maybe_decrypt_javdb_image(response.content)
+                # 若 CDN 仍返回 AVIF/HEIF，转成真 JPEG 再落盘
+                content = _transcode_avif_to_jpeg(content)
 
                 # 校验确实是图片再落盘：避免把空响应 / HTML 错误页写成 0 字节 .jpg
-                if not _looks_like_image(content):
+                if not content or not _looks_like_image(content):
                     logger.warning(
                         f"下载内容不是有效图片，跳过落盘: {url} "
                         f"({len(content) if content else 0} bytes, head={(content or b'')[:8]!r})"
@@ -285,7 +319,9 @@ class ImageProcessor:
         
         async with self._semaphore:
             try:
-                headers = {}
+                headers = {
+                    "Accept": "image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.5",
+                }
                 if referer:
                     headers["Referer"] = referer
                 
@@ -297,12 +333,16 @@ class ImageProcessor:
                 # JavDB CDN 图片可能被 XOR 混淆，先解密再让 PIL 打开
                 from app.utils.media_helpers import maybe_decrypt_javdb_image
                 content = maybe_decrypt_javdb_image(response.content)
+                content = _transcode_avif_to_jpeg(content)
+                if not content:
+                    return None
 
                 # 打开图片
                 image = Image.open(BytesIO(content))
                 
-                # 转换为 RGB（去除 alpha 通道）
-                if image.mode in ("RGBA", "P"):
+                # 转换为 RGB（去除 alpha 通道；LA/P 直接存 JPEG 会报
+                # "cannot write mode LA/P as JPEG"）
+                if image.mode != "RGB":
                     image = image.convert("RGB")
                 
                 # 调整尺寸
