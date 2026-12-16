@@ -39,6 +39,7 @@ private_keys/
 
 # 代理 / 节点配置（含真实服务器地址与协议参数，必须留在本机）
 xray_config.json
+mdcx_jp_proxy.json
 nodes.json
 jp_nodes.json
 jp_nodes_probe.json
@@ -60,6 +61,7 @@ webhooks.json
 backup_*
 backups/
 _refs
+_scratch
 
 # 运行时数据（保留 README 与空目录占位）
 data/**
@@ -219,6 +221,7 @@ node_modules/**
 MDCX-Desktop/dist/
 MDCX-Desktop/dist-electron/
 MDCX-Desktop/release/
+MDCX-Desktop/release-*/
 MDCX-Desktop/webdist/
 # Web 构建临时输出（static/ 里上万旧 chunk 清空会超时，改为构建到独立目录再增量覆盖）
 MDCX-Desktop/dist_web_*/
