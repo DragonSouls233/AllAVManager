@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import errno
 import logging
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
 from app.services.subtitle_sources import SOURCES
@@ -55,6 +57,10 @@ class FailReason(str, Enum):
     TIMEOUT = "timeout"
     DOWNLOAD_FAILED = "download_failed"
     WRITE_FAILED = "write_failed"
+    PATH_MISSING = "path_missing"          # 视频目录不存在（文件已移动/改名，DB 路径过期）
+    DRIVE_OFFLINE = "drive_offline"        # 盘符根不可达（网络盘断连/未挂载）
+    DISK_FULL = "disk_full"                # ENOSPC
+    PERMISSION_DENIED = "permission_denied"  # EROFS/EACCES/EPERM
     CANCELLED = "cancelled"
 
 
@@ -67,9 +73,22 @@ REASON_MESSAGE = {
     FailReason.BLOCKED: "站点暂时拒绝访问（可能触发风控），请稍后重试",
     FailReason.TIMEOUT: "搜索或下载超时，请稍后重试",
     FailReason.DOWNLOAD_FAILED: "字幕文件下载失败，已尝试全部候选",
-    FailReason.WRITE_FAILED: "写入视频目录失败（网络盘只读/磁盘已满）",
+    FailReason.WRITE_FAILED: "写入视频目录失败",
+    FailReason.PATH_MISSING: "视频目录不存在（文件可能已移动，请重新扫描媒体库）",
+    FailReason.DRIVE_OFFLINE: "网络盘未连接或不可用，请检查网络存储后重试",
+    FailReason.DISK_FULL: "磁盘空间不足，无法写入字幕",
+    FailReason.PERMISSION_DENIED: "视频目录不可写（只读或权限不足）",
     FailReason.CANCELLED: "已取消",
 }
+
+# 多个候选尝试里若出现多个原因，按「越能指导修复越优先」的顺序取一个
+_WRITE_REASON_PRIORITY = (
+    FailReason.DRIVE_OFFLINE,
+    FailReason.PATH_MISSING,
+    FailReason.DISK_FULL,
+    FailReason.PERMISSION_DENIED,
+    FailReason.WRITE_FAILED,
+)
 
 
 @dataclass
@@ -318,6 +337,48 @@ async def _probe_unknown_sizes(queue: list[SubtitleCandidate], budget: Budget) -
     return merge_and_rank(replaced)
 
 
+def _dir_missing_reason(parent: Path) -> FailReason:
+    """父目录不可用：区分「网络盘整体不在」和「单个目录不存在（文件被移动）」。"""
+    try:
+        anchor = parent.anchor
+    except Exception:  # noqa: BLE001
+        anchor = ""
+    if anchor:
+        try:
+            if not Path(anchor).exists():
+                return FailReason.DRIVE_OFFLINE
+        except OSError:
+            return FailReason.DRIVE_OFFLINE
+    return FailReason.PATH_MISSING
+
+
+def _classify_write_error(exc: BaseException, parent: Path) -> FailReason:
+    """把底层写异常翻译成可指导修复的原因，不再一律归为「磁盘已满」。"""
+    if isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return _dir_missing_reason(parent)
+    if isinstance(exc, PermissionError):
+        return FailReason.PERMISSION_DENIED
+    if isinstance(exc, OSError):
+        if exc.errno == errno.ENOSPC:
+            return FailReason.DISK_FULL
+        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+            return FailReason.PERMISSION_DENIED
+        if exc.errno == errno.ENOENT:
+            return _dir_missing_reason(parent)
+    return FailReason.WRITE_FAILED
+
+
+def _preflight_target(video_path: str) -> FailReason | None:
+    """搜索前先确认视频目录可写目标存在，避免白跑两站搜索后才发现路径过期。"""
+    parent = Path(video_path).parent
+    try:
+        if parent.is_dir():
+            return None
+    except OSError:
+        return _dir_missing_reason(parent)
+    return _dir_missing_reason(parent)
+
+
 async def _write_and_record(result: FetchResult, video_path: str, text: str,
                             cand: SubtitleCandidate, meta: dict, module: str | None,
                             movie_id: int | None) -> FetchResult:
@@ -334,11 +395,15 @@ async def _write_and_record(result: FetchResult, video_path: str, text: str,
     try:
         await asyncio.to_thread(_write)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[subtitle] 写入失败 %s: %s", target, exc)
+        reason = _classify_write_error(exc, parent)
+        logger.warning(
+            "[subtitle] 写入失败 %s [%s -> %s]: %s",
+            target, type(exc).__name__, reason.value, exc,
+        )
         result.ok = False
         result.status = "failed"
-        result.reason = FailReason.WRITE_FAILED
-        result.message = REASON_MESSAGE[FailReason.WRITE_FAILED]
+        result.reason = reason
+        result.message = REASON_MESSAGE[reason]
         return result
 
     result.ok = True
@@ -470,8 +535,8 @@ async def _download_for(code: str, video_path: str, budget: Budget, result: Fetc
         result.reason = FailReason.BLOCKED
     elif reasons and reasons <= {FailReason.TIMEOUT.value}:
         result.reason = FailReason.TIMEOUT
-    elif FailReason.WRITE_FAILED.value in reasons:
-        result.reason = FailReason.WRITE_FAILED
+    elif (write_reason := next((r for r in _WRITE_REASON_PRIORITY if r.value in reasons), None)):
+        result.reason = write_reason
     else:
         result.reason = FailReason.DOWNLOAD_FAILED
     result.message = REASON_MESSAGE[result.reason]
@@ -496,6 +561,15 @@ async def fetch_for_code(
                        movie_id=movie_id)
     if not file_path:
         return _failed(FailReason.NO_FILE_PATH, target_code,
+                       elapsed_ms=int((time.monotonic() - started) * 1000), movie_id=movie_id)
+
+    # 目录预检（2026-12-16）：DB 路径过期/网络盘断连时直接给出准确原因，
+    # 不浪费两站搜索与下载；也避免把「目录不存在」误报成「磁盘已满」。
+    write_blocker = await asyncio.to_thread(_preflight_target, file_path)
+    if write_blocker is not None:
+        logger.info("[subtitle] 写入目标不可用 code=%s reason=%s path=%s",
+                    target_code, write_blocker.value, file_path)
+        return _failed(write_blocker, target_code,
                        elapsed_ms=int((time.monotonic() - started) * 1000), movie_id=movie_id)
 
     if not overwrite:
