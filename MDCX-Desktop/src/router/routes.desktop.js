@@ -60,6 +60,78 @@ export const routes = [
         component: () => import('@/views/desktop/MovieDetail.vue'),
         meta: { title: '详情' }
       },
+
+      // ===== 扩展入口（P3，2026-12-17）：全部为只读浏览/消费向，复用 Web 现有页面 =====
+      {
+        // LTX 影片库：复用影片库，props 锁定 jav + 高清无码（不改 store 筛选）
+        path: 'jav/ltx',
+        name: 'LtxLibrary',
+        component: () => import('@/views/desktop/Library.vue'),
+        props: { ltxOnly: true },
+        meta: { title: 'LTX 影片库' }
+      },
+      {
+        path: 'jav/ltx-actors',
+        name: 'LtxActors',
+        component: () => import('@/views/jav/LtxActors.vue'),
+        meta: { title: 'LTX 演员' }
+      },
+      {
+        // 复用桌面演员作品页；meta.module 固定 jav（LtxActors 跳转只带 ltx=1）
+        path: 'jav/ltx-actors/:id',
+        name: 'LtxActorWorks',
+        component: () => import('@/views/desktop/ActorWorks.vue'),
+        meta: { title: 'LTX 演员作品', module: 'jav' }
+      },
+      {
+        path: 'jav/ltx-gap',
+        name: 'LtxGap',
+        component: () => import('@/views/jav/LtxGap.vue'),
+        meta: { title: 'LTX 补全' }
+      },
+      {
+        path: 'jav/ltx-playlists',
+        name: 'LtxPlaylists',
+        component: () => import('@/views/jav/LtxPlaylists.vue'),
+        meta: { title: 'LTX 片单' }
+      },
+      {
+        // 复用页（LTX 补全 / 观影队列）内部按 web 形态跳 /jav/movies/:id，这里映射到桌面详情页
+        path: 'jav/movies/:id',
+        name: 'JavMovieDetail',
+        component: () => import('@/views/desktop/MovieDetail.vue'),
+        meta: { title: '详情', module: 'jav' }
+      },
+      {
+        path: 'playlists',
+        name: 'Playlists',
+        component: () => import('@/views/Playlists.vue'),
+        meta: { title: '播放列表' }
+      },
+      {
+        path: 'queues',
+        name: 'Queues',
+        component: () => import('@/views/Queue.vue'),
+        meta: { title: '观影队列' }
+      },
+      {
+        path: 'cover-wall',
+        name: 'CoverWall',
+        component: () => import('@/views/CoverWall.vue'),
+        meta: { title: '封面墙' }
+      },
+      {
+        path: 'jav/leaderboard',
+        name: 'Leaderboard',
+        component: () => import('@/views/jav/Leaderboard.vue'),
+        meta: { title: '排行榜' }
+      },
+      {
+        path: 'jav/top250',
+        name: 'Top250',
+        component: () => import('@/views/jav/Top250.vue'),
+        meta: { title: 'Top250' }
+      },
       {
         path: 'settings',
         name: 'Settings',
@@ -75,17 +147,10 @@ export const routes = [
     component: () => import('@/views/Play.vue')
   },
   {
-    // 桌面端原生 mpv 播放器宿主：整页黑屏，mpv 经 --wid 嵌入并覆盖客户区
+    // 桌面端原生 mpv 播放器启动页：只负责拉起独立 mpv 原生窗口（无 --wid 嵌入/无 OSD 浮层）
     path: '/mpv/:module/:id',
     name: 'MpvPlay',
     component: () => import('@/views/desktop/MpvStage.vue'),
-    meta: { public: true }
-  },
-  {
-    // 透明 OSD 浮层（独立置顶窗口），不套任何布局
-    path: '/mpv-osd',
-    name: 'MpvOsd',
-    component: () => import('@/views/desktop/MpvOsd.vue'),
     meta: { public: true }
   },
   {

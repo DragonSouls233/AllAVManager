@@ -207,6 +207,13 @@ async def list_movies(
     tag_ids: Optional[str] = Query(None, description="多个标签ID，逗号分隔，如 '1,2,3'"),
     tag_mode: str = Query("OR", description="标签筛选模式: OR（任一匹配）/ AND（全部匹配）"),
     actor_id: Optional[int] = None,
+    actor: Optional[str] = Query(None, description="按演员名过滤（token 边界匹配 actor 字段，如 'Anna' 不误命中 'Anna Cherry7'）"),
+    is_chinese: Optional[int] = Query(None, description="1=仅中文（is_chinese=1，仅 jav 等有此列的模型生效）"),
+    no_chinese: Optional[int] = Query(None, description="1=仅没中文（is_chinese 为 0 或未判定 NULL）"),
+    solo: Optional[int] = Query(None, description="1=仅单人作品（actor 字段非空且不含多演员分隔符）"),
+    info_state: Optional[str] = Query(
+        None, description="信息全/不全（仅 jav）：complete=信息全 / incomplete=信息不全（NFO+封面+预览图）"
+    ),
     is_uncensored: Optional[bool] = Query(None, description="True=仅无码（is_uncensored=1）"),
     is_hd_uncensored: Optional[bool] = Query(
         None, description="True=仅高清无码（-LTX/-C-LTX，仅 jav 模型有此列）"
@@ -259,6 +266,8 @@ async def list_movies(
         and not tag_id_list and is_favorite is None
         and favorite_group_id is None and min_rating is None and max_rating is None
         and not letter and has_subtitle is None and subtitle_state is None
+        and is_chinese is None and no_chinese is None and solo is None
+        and not actor and info_state is None
     )
     cache_key = (
         f"movies:list:{module}:{page}:{page_size}:{status}:{maker}:{studio}:{series}:{tag_id}:{actor_id}"
@@ -319,6 +328,26 @@ async def list_movies(
 
     if actor_id:
         query = query.join(MovieActor, MovieModel.id == MovieActor.movie_id).where(MovieActor.actor_id == actor_id)
+
+    # 按演员名过滤（与 /jav/movies 同口径：token 边界匹配，避免子串误命中）
+    if actor and hasattr(MovieModel, "actor"):
+        query = query.where(actor_name_condition(MovieModel.actor, actor))
+
+    # 中文 / 没中文（与 /jav/movies 同口径：没中文 = is_chinese 为 0 或未判定 NULL）
+    if is_chinese and hasattr(MovieModel, "is_chinese"):
+        query = query.where(MovieModel.is_chinese == 1)
+    if no_chinese and hasattr(MovieModel, "is_chinese"):
+        query = query.where(or_(MovieModel.is_chinese == 0, MovieModel.is_chinese.is_(None)))
+
+    # 单人作品（与 /jav/movies 同口径：actor 字段非空且不含多演员分隔符，不依赖恒空的 MovieActor 表）
+    if solo and hasattr(MovieModel, "actor"):
+        query = query.where(
+            MovieModel.actor.isnot(None),
+            MovieModel.actor != "",
+            ~MovieModel.actor.contains(","),
+            ~MovieModel.actor.contains("，"),
+            ~MovieModel.actor.contains("、"),
+        )
 
     # 收藏过滤（从 system.db 查收藏的 movie ID，再过滤模块查询）
     if is_favorite is True or favorite_group_id is not None:
@@ -388,6 +417,33 @@ async def list_movies(
             query = query.where(~ext)
             if inner_codes:
                 query = query.where(~MovieModel.code.in_(inner_codes))
+
+    # 信息全/不全（仅 jav）：需检查 NFO 文件是否存在，无法纯 SQL 完成。
+    # 先按 DB 列预筛候选（沿用当前 query 的全部过滤条件），逐部判定后把命中的 id 回填进 query，
+    # 后续排序 / 分页 / 计数仍走原有 SQL 流程，不另起一套。
+    if info_state in ("complete", "incomplete") and module == "jav" and hasattr(MovieModel, "cover_url"):
+        cand_stmt = query.with_only_columns(
+            MovieModel.id, MovieModel.code, MovieModel.cover_url,
+            MovieModel.poster_url, MovieModel.sample_images,
+        )
+        cand_rows = (await session.execute(cand_stmt)).all()
+        matched_ids: list[int] = []
+        for mid, code, cover_url, poster_url, sample_images in cand_rows:
+            has_cover = bool(cover_url or poster_url)
+            si = (sample_images or "").strip()
+            has_sample = bool(si and si not in ("[]", "null"))
+            has_nfo = False
+            if code:
+                try:
+                    has_nfo = (get_movie_local_dir("jav", code) / "movie.nfo").exists()
+                except Exception:
+                    has_nfo = False
+            is_complete = has_cover and has_sample and has_nfo
+            if is_complete == (info_state == "complete"):
+                matched_ids.append(mid)
+        if not matched_ids:
+            return MovieListResponse(total=0, items=[])
+        query = query.where(MovieModel.id.in_(matched_ids))
 
     # 计算总数
     count_query = select(func.count()).select_from(query.subquery())

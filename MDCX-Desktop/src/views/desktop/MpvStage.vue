@@ -9,8 +9,10 @@
       </div>
     </div>
     <div v-else class="mpv-stage-hint">
-      {{ launching ? '正在启动 mpv…' : '播放结束，正在返回…' }}
+      {{ launching ? '正在打开独立播放器窗口…' : '播放结束，正在返回…' }}
+      <div class="mpv-stage-sub">影片已在新窗口播放，支持拖动 / 最小化 / 全屏；关闭该窗口即可返回。</div>
       <span v-if="resumeSec > 0" class="mpv-stage-resume">检测到上次观看至 {{ fmtPos(resumeSec) }}，已续播</span>
+      <button class="mpv-btn ghost mpv-stage-back" @click="fallback">改用网页播放器</button>
     </div>
   </div>
 </template>
@@ -48,6 +50,32 @@ function fmtPos(sec) {
   const m = Math.floor((p % 3600) / 60)
   const s = p % 60
   return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`
+}
+
+/**
+ * 自动挂载字幕（2026-12-17 A+B 重构配套）：
+ * mpv 的 --sub-auto=all 只对本地文件路径生效，我们的片源是 HTTP Range 流，
+ * 所以必须显式拉取字幕列表、挑一条外挂字幕以 URL 形式传给 mpv（--sub-file）。
+ * 挑选规则：中文优先（language=zh 或文件名含 chs/chinese/中文）；srt/ass 都可——
+ * mpv 内置 libass，.ass 原生渲染无乱码。字幕内容经服务端 /subtitles/file
+ * 统一转 UTF-8 下发，GBK/Big5 字幕也不会乱码。拿不到字幕返回 ''（静默不挂）。
+ */
+async function fetchBestSubtitleUrl(base) {
+  try {
+    const res = await fetch(`${base}/api/v1/player/${id}/subtitles?module=${encodeURIComponent(module)}`)
+    if (!res.ok) return ''
+    const data = await res.json()
+    const list = (data?.external || []).filter((s) => s?.path)
+    if (!list.length) return ''
+    const zh =
+      list.find((s) => s.language === 'zh') ||
+      list.find((s) => /chs|cht|\.zh|chinese|中文/i.test(s.filename || ''))
+    const pick = zh || list[0]
+    const q = new URLSearchParams({ path: pick.path, module })
+    return `${base}/api/v1/player/${id}/subtitles/file?${q.toString()}`
+  } catch {
+    return ''
+  }
 }
 
 /** 查询该片最近一次未看完进度（续播点） */
@@ -119,7 +147,10 @@ async function launch() {
   }
   resumeSec.value = start
 
-  const result = await api.mpvStart({ url, start, module, id })
+  // 自动挂载字幕：拉取列表挑最佳外挂字幕（失败/无字幕则不传，静默播放）
+  const subFile = await fetchBestSubtitleUrl(base)
+
+  const result = await api.mpvStart({ url, start, module, id, subFile: subFile || undefined })
   if (result && result.ok === false) {
     error.value = result.error || '启动失败'
     launching.value = false
@@ -165,8 +196,8 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-/* 这个页面只是 mpv 的嵌入宿主：mpv 画面会完全覆盖客户区，
-   所以这里保持纯黑，任何 UI 都看不见（控制条在 OSD overlay 窗口里） */
+/* 这个页面只负责拉起 mpv 独立原生窗口（无 --wid 嵌入 / 无 OSD 浮层），
+   自身保持纯黑提示页；mpv 画面/控制条都在独立窗口里由 Windows 原生管理 */
 .mpv-stage {
   height: calc(100vh - var(--titlebar-h, 0px));
   background: #000;
@@ -177,11 +208,23 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 
+.mpv-stage-sub {
+  margin-top: 10px;
+  color: rgba(255, 255, 255, 0.38);
+  font-size: 12px;
+  max-width: 420px;
+  line-height: 1.6;
+}
+
 .mpv-stage-resume {
   display: block;
   margin-top: 6px;
   color: rgba(0, 163, 255, 0.8);
   font-size: 12px;
+}
+
+.mpv-stage-back {
+  margin-top: 16px;
 }
 
 .mpv-stage-error {

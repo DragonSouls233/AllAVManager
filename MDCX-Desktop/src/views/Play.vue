@@ -852,18 +852,30 @@ const gifForm = reactive({ duration: 3.0, width: 480, fps: 12 })
 // 字幕
 const subtitles = ref({ embedded: [], external: [] })
 
-// 自动加载第一个外挂字幕：后端 getPlayerConfig 已返回 subtitles，
+// 自动挂载外挂字幕：后端 getPlayerConfig 已返回 subtitles，
 // 但此前播放器从不自动加载（只有点字幕表格行才 loadExternalSubtitle），
-// 导致封面显示「字幕」徽标、在线播放却无字幕。这里把首个外挂字幕转成 URL 传给播放器。
+// 导致封面显示「字幕」徽标、在线播放却无字幕。
+// 挑选规则（2026-12-17 播放器 A+B 重构配套）：
+//  1. Artplayer 原生只认 srt/vtt——.ass 会被当 srt 解析出乱码，
+//     所以自动挂载只在 .srt/.vtt 里挑；只有 .ass 时不自动挂载（字幕表格仍可手动加载）。
+//  2. 中文优先：language=zh（后端 _detect_language 按文件名识别），
+//     其次文件名含 chs/cht/zh/chinese/中文；否则取第一条。
+const pickAutoSubtitle = () => {
+  const list = (subtitles.value?.external || []).filter((s) => s?.path)
+  if (!list.length) return null
+  const webOk = list.filter((s) => s.ext === '.srt' || s.ext === '.vtt')
+  if (!webOk.length) return null
+  const zh =
+    webOk.find((s) => s.language === 'zh') ||
+    webOk.find((s) => /chs|cht|\.zh|chinese|中文/i.test(s.filename || ''))
+  return zh || webOk[0]
+}
 const autoSubtitleUrl = computed(() => {
-  const first = subtitles.value?.external?.[0]
-  if (!first?.path) return ''
-  return getSubtitleFileUrl(route.params.id, first.path, activeModule())
+  const sub = pickAutoSubtitle()
+  if (!sub) return ''
+  return getSubtitleFileUrl(route.params.id, sub.path, activeModule())
 })
-const autoSubtitleType = computed(() => {
-  const ext = subtitles.value?.external?.[0]?.ext
-  return ext === '.vtt' ? 'vtt' : 'srt'
-})
+const autoSubtitleType = computed(() => (pickAutoSubtitle()?.ext === '.vtt' ? 'vtt' : 'srt'))
 
 // ===== 字幕质检（只读分析，独立可选工具）=====
 const qualityVisible = ref(false)
@@ -1438,6 +1450,11 @@ const loadVideo = async () => {
 const onPlayerReady = (a) => {
   art = a
   startRecording()
+  // 显式 start（秒）直达：详情页「继续播放」传入，优先于历史续播提示
+  const startSec = Number(route.query.start)
+  if (Number.isFinite(startSec) && startSec > 0) {
+    try { a.currentTime = startSec } catch { /* 忽略 */ }
+  }
   // 播放速度记忆：恢复上次倍速，并在用户调整时保存（Artplayer 原生 playbackRate 控件）
   try {
     const savedRate = Number(localStorage.getItem('mdcx_playback_rate'))
@@ -1498,6 +1515,14 @@ const openExternal = async (protocol) => {
 }
 
 const playWithMpv = async () => {
+  // 桌面端：走本地独立原生 mpv 窗口（JavBoss 式），不再依赖服务端在远端起 mpv。
+  // 入口统一经 MpvStage，传入 module + id，由主进程启动独立窗口 + IPC 控制。
+  if (typeof window !== 'undefined' && window.electronAPI?.mpvStart) {
+    const mod = currentModule.value || movie.value?.module_type || 'jav'
+    router.push({ path: `/mpv/${mod}/${route.params.id}` })
+    return
+  }
+  // Web 端没有本地 mpv：保留服务端 API 兜底（在服务器所在机器播放）
   if (currentModule.value) {
     ElMessage.info('模块影片暂不支持 mpv 播放，请使用浏览器播放')
     return
@@ -1686,15 +1711,16 @@ const loadExternalSubtitle = (sub) => {
   if (!art) return
   // 通过 URL 加载外挂字幕(使用工具函数统一 base URL)
   const subtitleUrl = getSubtitleFileUrl(route.params.id, sub.path, activeModule())
-  // Artplayer 5 用 art.subtitle.init 加载
+  // Artplayer 5 动态挂载必须走 art.subtitle.switch()——直接对 art.subtitle
+  // 赋值会覆盖组件实例，字幕静默失效（2026-12-17 实测定位）。
   // encoding 用后端嗅探到的源编码；后端已统一转码为 UTF-8 下发，
-  // 这里仍传 utf-8 是因为 Artplayer 收到的是 UTF-8 字节流。
-  art.subtitle = {
-    url: subtitleUrl,
+  // 这里仍传 utf-8 是因为收到的是 UTF-8 字节流。
+  art.subtitle.switch(subtitleUrl, {
     type: sub.ext === '.vtt' ? 'vtt' : 'srt',
     encoding: 'utf-8',
     style: { color: '#fff' },
-  }
+    name: sub.filename,
+  })
   ElMessage.success(`已加载字幕：${sub.filename}`)
 }
 
@@ -1799,12 +1825,12 @@ const loadOnlineSubtitle = async (row) => {
     // 释放旧 blob，避免内存泄漏
     onlineSubBlobUrls.value.forEach((u) => URL.revokeObjectURL(u))
     onlineSubBlobUrls.value = [blobUrl]
-    art.subtitle = {
-      url: blobUrl,
+    // Artplayer 5 动态挂载必须走 switch()（直接赋值会覆盖组件实例，静默失效）
+    art.subtitle.switch(blobUrl, {
       type: 'vtt',
       encoding: 'utf-8',
       style: { color: '#fff' },
-    }
+    })
     ElMessage.success(`已加载在线字幕：${row.title}（${usedIndex === 0 ? '简体中文' : '繁体中文'}）`)
   } catch (e) {
     ElMessage.error(`在线字幕加载失败：${e.message || e}`)

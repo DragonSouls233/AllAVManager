@@ -108,6 +108,7 @@ import { useLibraryStore } from '@/stores/library'
 import { getModuleCategories, getMoviesByCategory } from '@/api'
 import { getAnimeMovies, getAnimeCategories } from '@/api/anime'
 import { decorateMovies, fmtCount, enrichStatus } from '@/utils/browse'
+import { buildPlayLocation } from '@/utils/playerPref'
 
 const PAGE = 48
 const router = useRouter()
@@ -236,7 +237,7 @@ function openDetail(movie) {
   router.push(`/movie/${lib.currentModule}/${movie.id}`)
 }
 function playMovie(movie) {
-  router.push(`/mpv/${lib.currentModule}/${movie.id}`)
+  router.push(buildPlayLocation(lib.currentModule, movie.id))
 }
 
 watch(() => lib.currentModule, () => {

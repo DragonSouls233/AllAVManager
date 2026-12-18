@@ -1,11 +1,15 @@
 import { app, BrowserWindow, Menu, ipcMain, shell, Tray, nativeImage, globalShortcut, nativeTheme, Notification, dialog } from 'electron'
-import { startMpv, stopMpv, commandMpv, setProperty, getMpvState, getMpvLog } from './mpv-embed.js'
+import { startMpv, stopMpv, commandMpv, setProperty, getMpvState, getMpvLog, setExitHandler } from './mpv-embed.js'
 import { fileURLToPath } from 'url'
 import { dirname, join } from 'path'
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'fs'
+import { existsSync } from 'fs'
 import { createRequire } from 'module'
+import { writeLog, createErrorHtml } from './logger.js'
+import { PREFS_FILE, DEFAULT_PREFS, loadPrefs, savePrefs } from './prefs.js'
+import { loadWindowState, trackWindowState } from './window-state.js'
+import { setupAutoUpdater, getAutoUpdater } from './updater.js'
 
-// ESM 中加载 CommonJS 模块（electron-updater 是 CommonJS）
+// ESM 中加载 CommonJS 模块（主进程里用 require 加载 http / os 等）
 const require = createRequire(import.meta.url)
 
 const __filename = fileURLToPath(import.meta.url)
@@ -25,60 +29,6 @@ const isDev = process.env.NODE_ENV === 'development'
 // 仅保留 no-sandbox（应用需要它运行 mpv 等子进程）。
 app.commandLine.appendSwitch('no-sandbox')
 
-// ===== 日志 =====
-function writeLog(message) {
-  try {
-    const logDir = join(app.getPath('userData'), 'logs')
-    mkdirSync(logDir, { recursive: true })
-    appendFileSync(join(logDir, 'desktop.log'), `[${new Date().toISOString()}] ${message}\n`, 'utf8')
-  } catch (error) {
-    console.error(error)
-  }
-}
-
-function createErrorHtml(title, detail) {
-  return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>body{margin:0;background:#111827;color:#e5e7eb;font-family:Arial,"Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;height:100vh}.box{max-width:760px;padding:32px;background:#1f2937;border-radius:16px;box-shadow:0 20px 60px rgba(0,0,0,.35)}h1{margin:0 0 16px;color:#60a5fa}pre{white-space:pre-wrap;color:#fca5a5;background:#111827;padding:16px;border-radius:8px}</style></head><body><div class="box"><h1>${title}</h1><p>MDCX Desktop start failed.</p><pre>${detail}</pre></div></body></html>`
-}
-
-// ===== 桌面偏好持久化 =====
-const PREFS_FILE = () => join(app.getPath('userData'), 'desktop-prefs.json')
-
-const DEFAULT_PREFS = {
-  // 系统托盘
-  enable_tray: true,
-  minimize_to_tray: true,        // 关闭窗口时最小化到托盘
-  close_to_tray: true,           // 点击关闭按钮时最小化到托盘（vs 直接退出）
-  // 全局快捷键（空字符串表示禁用）
-  shortcut_show_hide: 'CommandOrControl+Shift+M',  // 显示/隐藏主窗口
-  shortcut_play_pause: 'CommandOrControl+Shift+P', // 播放/暂停 mpv
-  shortcut_screenshot: 'CommandOrControl+Shift+S', // mpv 截图
-  // 自动更新
-  auto_update: true,
-  // 启动行为
-  start_minimized: false,
-  // 主题（与前端 localStorage mdcx_theme 同步）
-  theme: 'system'                // light / dark / system
-}
-
-function loadPrefs() {
-  try {
-    if (!existsSync(PREFS_FILE())) return { ...DEFAULT_PREFS }
-    const data = JSON.parse(readFileSync(PREFS_FILE(), 'utf8'))
-    return { ...DEFAULT_PREFS, ...data }
-  } catch (e) {
-    writeLog(`loadPrefs failed: ${e.message}`)
-    return { ...DEFAULT_PREFS }
-  }
-}
-
-function savePrefs(prefs) {
-  try {
-    writeFileSync(PREFS_FILE(), JSON.stringify(prefs, null, 2), 'utf8')
-  } catch (e) {
-    writeLog(`savePrefs failed: ${e.message}`)
-  }
-}
-
 let currentPrefs = { ...DEFAULT_PREFS }
 
 // ===== 创建主窗口 =====
@@ -86,9 +36,11 @@ function createWindow() {
   writeLog('createWindow start')
   Menu.setApplicationMenu(null)
 
+  const winState = loadWindowState()
   mainWindow = new BrowserWindow({
-    width: 1400,
-    height: 900,
+    width: winState.width,
+    height: winState.height,
+    ...(winState.x != null ? { x: winState.x, y: winState.y } : {}),
     minWidth: 1024,
     minHeight: 700,
     // 隐藏原生标题栏，使用自定义 TitleBar.vue
@@ -105,6 +57,8 @@ function createWindow() {
     show: !currentPrefs.start_minimized,
     backgroundColor: '#111827'
   })
+  if (winState.isMaximized) mainWindow.maximize()
+  trackWindowState(mainWindow)
 
   // 窗口状态广播给渲染进程
   const broadcastWindowState = () => {
@@ -418,36 +372,6 @@ function unregisterAllShortcuts() {
 
 // ===== 自动更新（electron-updater）=====
 // 注意：electron-updater 是可选依赖，未安装时优雅降级
-let autoUpdater = null
-try {
-  autoUpdater = require('electron-updater').autoUpdater
-} catch (e) {
-  writeLog('electron-updater not installed, auto-update disabled')
-}
-
-function setupAutoUpdater() {
-  if (!autoUpdater || !currentPrefs.auto_update) return
-
-  autoUpdater.autoDownload = false
-  autoUpdater.autoInstallOnAppQuit = true
-
-  const sendUpdaterEvent = (type, payload = {}) => {
-    if (mainWindow) mainWindow.webContents.send('updater-event', { type, ...payload })
-  }
-
-  autoUpdater.on('checking-for-update', () => sendUpdaterEvent('checking'))
-  autoUpdater.on('update-available', (info) => sendUpdaterEvent('available', { version: info.version, releaseNotes: info.releaseNotes }))
-  autoUpdater.on('update-not-available', () => sendUpdaterEvent('not-available'))
-  autoUpdater.on('download-progress', (progress) => sendUpdaterEvent('progress', { percent: progress.percent, transferred: progress.transferred, total: progress.total }))
-  autoUpdater.on('update-downloaded', (info) => sendUpdaterEvent('downloaded', { version: info.version }))
-  autoUpdater.on('error', (err) => sendUpdaterEvent('error', { message: err?.message || String(err) }))
-
-  // 启动后 30 秒检查一次更新
-  setTimeout(() => {
-    autoUpdater.checkForUpdates().catch((e) => writeLog(`autoUpdater.checkForUpdates failed: ${e.message}`))
-  }, 30_000)
-}
-
 // ===== 单例锁 =====
 const gotTheLock = app.requestSingleInstanceLock()
 if (!gotTheLock) {
@@ -526,7 +450,7 @@ app.whenReady().then(() => {
   createWindow()
   createTray()
   registerAllShortcuts()
-  setupAutoUpdater()
+  setupAutoUpdater({ getWindow: () => mainWindow, autoCheck: currentPrefs.auto_update })
 }).catch((error) => {
   writeLog(`app ready failed ${error.stack || error.message}`)
 })
@@ -553,6 +477,8 @@ app.on('activate', () => {
 
 app.on('before-quit', () => {
   isQuiting = true
+  // 退出前停掉 mpv 子进程，避免残留占着管道/文件句柄
+  try { stopMpv() } catch (e) {}
 })
 
 app.on('will-quit', () => {
@@ -589,84 +515,40 @@ ipcMain.on('tray-toggle', () => {
 })
 ipcMain.on('tray-show', () => showMainWindow())
 
-// ===== mpv 内嵌播放器 =====
-// OSD 是一个透明、无边框、置顶的 overlay 窗口，浮在 mpv 画面之上。
-// 主窗口的客户区被 mpv 完全占据，所以控制条必须放在独立窗口里。
-let osdWindow = null
+// ===== mpv 独立原生窗口播放器（JavBoss 式，方案 B 2026-12-17）=====
+// mpv 自己开原生窗口，画面 + OSC 控制条 + 拖动/最小化/最大化/全屏全部由 mpv 与
+// Windows 原生管理；Electron 只保留一条 JSON IPC 控制通道（进度上报 / 退出回主窗口）。
+// 旧架构（--wid 嵌入 + 透明 OSD 三窗口叠加）已彻底移除——那是「有声音没画面 /
+// 无法拖动 / 无法最小化」的根因。
 let currentPlayCtx = null
 
-function osdLoad() {
-  if (isDev) {
-    osdWindow.loadURL('http://localhost:5173/#/mpv-osd').catch(() => {})
-  } else {
-    osdWindow.loadFile(join(__dirname, '../dist/index.html'), { hash: '/mpv-osd' }).catch(() => {})
+/** 统一退出播放：停 mpv、回主窗口影片库 */
+function exitPlayer() {
+  writeLog('mpv-exit (unified)')
+  stopMpv()
+  currentPlayCtx = null
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (!mainWindow.isVisible()) mainWindow.show()
+    mainWindow.webContents.send('mpv-exit')
   }
 }
 
-function createOsdWindow() {
-  if (osdWindow && !osdWindow.isDestroyed()) return osdWindow
-  if (!mainWindow) return null
-
-  const b = mainWindow.getContentBounds()
-  osdWindow = new BrowserWindow({
-    x: b.x,
-    y: b.y,
-    width: b.width,
-    height: b.height,
-    transparent: true,
-    frame: false,
-    resizable: false,
-    movable: false,
-    hasShadow: false,
-    skipTaskbar: true,
-    backgroundColor: '#00000000',
-    webPreferences: {
-      nodeIntegration: false,
-      contextIsolation: true,
-      sandbox: false,
-      preload: join(__dirname, 'preload.mjs')
-    }
-  })
-  osdWindow.setAlwaysOnTop(true, 'screen-saver')
-  // 默认鼠标穿透，事件转给下面的 mpv；OSD 激活时才收回
-  osdWindow.setIgnoreMouseEvents(true, { forward: true })
-  global.__mpvOsdWindows = [osdWindow]
-  osdLoad()
-
-  const syncBounds = () => {
-    if (!osdWindow || osdWindow.isDestroyed() || !mainWindow) return
-    osdWindow.setBounds(mainWindow.getContentBounds())
-  }
-  mainWindow.on('move', syncBounds)
-  mainWindow.on('resize', syncBounds)
-  mainWindow.on('maximize', syncBounds)
-  mainWindow.on('unmaximize', syncBounds)
-
-  osdWindow.on('closed', () => {
-    osdWindow = null
-    global.__mpvOsdWindows = []
-    stopMpv()
-  })
-  return osdWindow
-}
-
-function closeOsdWindow() {
-  if (osdWindow && !osdWindow.isDestroyed()) osdWindow.close()
-  osdWindow = null
-  global.__mpvOsdWindows = []
-}
+// mpv 进程自然退出（用户点 X / 按 q / 播完）→ 回主窗口
+setExitHandler(() => exitPlayer())
 
 ipcMain.handle('mpv-start', async (_event, opts = {}) => {
   if (!mainWindow) return { ok: false, error: '主窗口不存在' }
-  // 缓存当前播放影片上下文（OSD 窗口据此拉章节/缩略图等元数据）
+  // 缓存当前播放影片上下文（供 mpv-context 查询）
   currentPlayCtx = {
     module: String(opts.module || ''),
     id: Number(opts.id) || 0,
     url: String(opts.url || '')
   }
-  createOsdWindow()
-  const result = startMpv(mainWindow, opts)
-  writeLog(`mpv-start url=${opts.url} result=${JSON.stringify(result)}`)
+  // mpv-state 广播发给主窗口：MpvStage.vue 依赖它做续播/进度上报
+  global.__mpvMainReceiver = mainWindow
+  // 独立原生窗口：无需创建 Electron 宿主窗口 / OSD；主窗口保持可见（用户可同时操作）
+  const result = startMpv(opts)
+  writeLog(`mpv-start (standalone) url=${opts.url} result=${JSON.stringify(result)}`)
   return result
 })
 
@@ -679,42 +561,22 @@ ipcMain.on('mpv-set-prop', (_event, name, value) => setProperty(name, value))
 ipcMain.on('mpv-stop', () => {
   writeLog('mpv-stop')
   stopMpv()
-  closeOsdWindow()
   currentPlayCtx = null
 })
 
-// OSD / 宿主页主动退出播放：停 mpv、关 OSD，并让主窗口回到影片库
-ipcMain.on('mpv-exit', () => {
-  writeLog('mpv-exit')
-  stopMpv()
-  closeOsdWindow()
-  currentPlayCtx = null
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false)
-    mainWindow.webContents.send('mpv-exit')
-  }
-})
+// OSD / 宿主页主动退出播放
+ipcMain.on('mpv-exit', () => exitPlayer())
 
 ipcMain.on('mpv-fullscreen', () => {
-  if (!mainWindow || mainWindow.isDestroyed()) return
-  mainWindow.setFullScreen(!mainWindow.isFullScreen())
-  // 全屏切换后 OSD 要重新贴合主窗口
-  setTimeout(() => {
-    if (osdWindow && !osdWindow.isDestroyed() && mainWindow) {
-      osdWindow.setBounds(mainWindow.getContentBounds())
-    }
-  }, 300)
+  // 独立窗口：全屏由 mpv 原生处理，经 IPC 切 fullscreen 属性
+  commandMpv(['cycle', 'fullscreen'])
 })
 
 ipcMain.handle('mpv-state', () => getMpvState())
 ipcMain.handle('mpv-log', () => getMpvLog())
 
-// OSD 请求切换鼠标穿透：显示控制条时收回点击，隐藏后把事件还给 mpv
-ipcMain.on('mpv-osd-interactive', (_event, on) => {
-  if (osdWindow && !osdWindow.isDestroyed()) {
-    osdWindow.setIgnoreMouseEvents(!on, { forward: true })
-  }
-})
+// 兼容旧 OSD 的鼠标穿透 IPC：独立窗口模式下由 mpv 原生 OSC 处理，此处 no-op
+ipcMain.on('mpv-osd-interactive', (_event, _on) => { /* no-op：独立窗口无需穿透控制 */ })
 
 // 全局快捷键动态注册（让前端可临时注册额外的快捷键）
 ipcMain.handle('global-shortcut-register', (event, accelerator) => {
@@ -744,7 +606,8 @@ ipcMain.handle('global-shortcut-unregister', (event, accelerator) => {
 
 // 自动更新 IPC
 ipcMain.handle('updater-check', async () => {
-  if (!autoUpdater) return { ok: false, error: 'electron-updater not installed' }
+  const autoUpdater = getAutoUpdater()
+  if (!autoUpdater) return { ok: false, error: '当前版本未启用自动更新（便携版无 app-update.yml）' }
   try {
     const result = await autoUpdater.checkForUpdates()
     return { ok: true, version: result?.updateInfo?.version || null }
@@ -753,7 +616,8 @@ ipcMain.handle('updater-check', async () => {
   }
 })
 ipcMain.handle('updater-download', async () => {
-  if (!autoUpdater) return { ok: false, error: 'electron-updater not installed' }
+  const autoUpdater = getAutoUpdater()
+  if (!autoUpdater) return { ok: false, error: '当前版本未启用自动更新（便携版无 app-update.yml）' }
   try {
     await autoUpdater.downloadUpdate()
     return { ok: true }
@@ -762,6 +626,7 @@ ipcMain.handle('updater-download', async () => {
   }
 })
 ipcMain.on('updater-install', () => {
+  const autoUpdater = getAutoUpdater()
   if (autoUpdater) {
     isQuiting = true
     autoUpdater.quitAndInstall()

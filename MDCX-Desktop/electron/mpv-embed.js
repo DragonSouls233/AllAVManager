@@ -1,15 +1,17 @@
 /**
- * mpv 内嵌播放器（Electron 主进程侧）
+ * mpv 独立原生窗口播放器（Electron 主进程侧）
  *
- * 为什么不用 Web 播放器：Chromium 的 MSE 解不了 HEVC/H.265（尤其 10bit），
- * NAS 片源只能靠 ffmpeg 转码才能播，CPU 打满、拖动要等切片。
- * mpv 用 --wid 把自己嵌进 Electron 窗口的原生 HWND，GPU 硬解直通，
- * 零转码、拖动秒开。前端 OSD 走 JSON IPC 控制。
+ * 方案 B（2026-12-17，参考 JavBoss）：mpv 自己开一个原生窗口，画面 + OSC 控制条
+ * 全部由 mpv 与 Windows 原生管理，拖动/最小化/最大化/全屏 100% 可靠。
+ * Electron 侧只保留一条 JSON IPC 控制通道（进度上报、暂停/跳转、退出回主窗口）。
+ *
+ * ⚠️ 不再使用旧架构的 `--wid` 嵌入：旧版把画面绘进 Electron 宿主窗口 HWND，
+ *    再盖一个透明置顶 OSD 窗，三窗口叠加导致「有声音没画面 / 无法拖动 / 无法最小化」。
+ *    独立窗口模式从根上消除——Windows 原生管窗口，mpv 原生管画面。
  *
  * 链路：
- *   Electron 主窗口 HWND ──(--wid)──► mpv 子进程（原生渲染 + 硬解）
- *                    └──(webContents.send)──► OSD overlay 窗口（Vue 控制层）
- *   OSD ──(JSON IPC over \\.\pipe\)──► 主进程 ──► mpv
+ *   mpv 独立原生窗口（画面 + 原生 OSC）
+ *        └──(JSON IPC over \\.\pipe\)──► Electron 主进程 ──(mpv-state)──► 主窗口（进度上报）
  */
 import { spawn } from 'child_process'
 import net from 'net'
@@ -21,12 +23,10 @@ import { app } from 'electron'
 let mpvProc = null
 /** 与 mpv 的 JSON IPC 命名管道连接 */
 let ipcSocket = null
-/** 承载视频的宿主窗口 */
-let hostWindow = null
-/** 状态轮询定时器 */
-let pollTimer = null
 /** 收到的 mpv 日志尾部（用于诊断硬解是否生效） */
 let logTail = []
+/** mpv 进程退出回调（主进程注入，用于回主窗口） */
+let exitHandler = null
 
 const OBSERVED = ['time-pos', 'pause', 'duration', 'volume', 'mute', 'path', 'speed', 'hwdec-current']
 
@@ -88,15 +88,16 @@ function pushLog(line) {
   if (logTail.length > 200) logTail.shift()
 }
 
+/** 注册 mpv 进程退出回调（由主进程注入） */
+export function setExitHandler(fn) {
+  exitHandler = typeof fn === 'function' ? fn : null
+}
+
 function broadcast() {
-  if (!hostWindow || hostWindow.isDestroyed()) return
-  // 同时发给宿主窗口和 OSD overlay（overlay 由 main.js 注册进 osdWindows）
-  hostWindow.webContents.send('mpv-state', { ...state })
-  if (global.__mpvOsdWindows) {
-    for (const w of global.__mpvOsdWindows) {
-      if (w && !w.isDestroyed()) w.webContents.send('mpv-state', { ...state })
-    }
-  }
+  const payload = { ...state }
+  // 主窗口经 global.__mpvMainReceiver 接收 mpv-state，做续播/进度上报
+  const main = global.__mpvMainReceiver
+  if (main && !main.isDestroyed()) main.webContents.send('mpv-state', payload)
 }
 
 function sendCommand(args) {
@@ -172,13 +173,13 @@ function connectIpc(pipePath, attempt = 0) {
 }
 
 /**
- * 启动 mpv 并嵌入指定窗口。
- * @param {BrowserWindow} win 宿主窗口（视频画面画在它的客户区）
- * @param {object} opts { url, start, mpvPath, subFile, audioTrack }
+ * 启动 mpv 独立原生窗口。
+ * ⚠️ 不传 --wid / --no-border / --window-dragging —— 让 mpv 自己开原生窗口，
+ *    用自带 OSC 控制条（--osc=yes），拖动/最小化/最大化/全屏由 Windows 原生处理。
+ * @param {object} opts { url, start, mpvPath, subFile, title }
  */
-export function startMpv(win, opts = {}) {
+export function startMpv(opts = {}) {
   stopMpv()
-  hostWindow = win
 
   const mpvPath = findMpvPath(opts.mpvPath)
   if (!mpvPath) {
@@ -188,15 +189,6 @@ export function startMpv(win, opts = {}) {
     return { ok: false, error: state.error }
   }
 
-  const handle = win.getNativeWindowHandle()
-  // Windows: HWND（x64 为 8 字节）；其他平台退回 4 字节读法
-  let wid = 0
-  try {
-    wid = handle.length >= 8 ? handle.readBigUInt64LE(0) : BigInt(handle.readUInt32LE(0))
-  } catch {
-    wid = 0
-  }
-
   const pipePath = `\\\\.\\pipe\\mdcx-mpv-${process.pid}`
   state.error = ''
   state.hwdec = ''
@@ -204,27 +196,23 @@ export function startMpv(win, opts = {}) {
 
   const args = [
     opts.url,
-    `--wid=${wid}`,
-    '--no-border',
-    '--osc=no',
-    '--window-dragging=no',
     '--force-window=yes',
     '--idle=yes',
     '--keep-open=always',
-    '--no-focus-on-open',
     `--input-ipc-server=${pipePath}`,
     '--hwdec=auto-safe',
     '--vo=gpu',
     '--gpu-api=d3d11',
+    '--osc=yes',
     '--sub-auto=all',
     '--audio-file-auto=all',
-    '--osd-level=0',
+    `--title=${opts.title || 'MDCX 播放器'}`,
     '--no-config'
   ]
   if (opts.start && opts.start > 0) args.push(`--start=${opts.start}`)
   if (opts.subFile) args.push(`--sub-file=${opts.subFile}`)
 
-  mpvProc = spawn(mpvPath, args, { windowsHide: true })
+  mpvProc = spawn(mpvPath, args, { windowsHide: false })
 
   mpvProc.stdout?.on('data', (d) => pushLog(d.toString()))
   mpvProc.stderr?.on('data', (d) => pushLog(d.toString()))
@@ -238,6 +226,10 @@ export function startMpv(win, opts = {}) {
     state.loaded = false
     mpvProc = null
     broadcast()
+    // mpv 窗口已关闭（自然结束 / 用户按 q / 点 X）→ 通知主进程回主窗口
+    if (exitHandler) {
+      try { exitHandler() } catch { /* 忽略 */ }
+    }
   })
 
   // mpv 要先起来才会监听管道，稍等再连
@@ -245,7 +237,7 @@ export function startMpv(win, opts = {}) {
 
   state.running = true
   broadcast()
-  return { ok: true, mpvPath, wid: String(wid) }
+  return { ok: true, mpvPath, mode: 'standalone' }
 }
 
 export function commandMpv(args) {
@@ -257,7 +249,6 @@ export function setProperty(name, value) {
 }
 
 export function stopMpv() {
-  if (pollTimer) { clearInterval(pollTimer); pollTimer = null }
   try {
     if (ipcSocket && !ipcSocket.destroyed) {
       ipcSocket.write(JSON.stringify({ command: ['quit'] }) + '\n')

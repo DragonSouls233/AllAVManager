@@ -65,7 +65,7 @@
     <div class="cinema-body">
       <nav class="cinema-rail" aria-label="主导航">
         <div
-          v-for="item in navItems"
+          v-for="item in primaryNav"
           :key="item.path"
           class="cinema-rail-item"
           :class="{ active: isActive(item) }"
@@ -76,6 +76,21 @@
           @keyup.enter="go(item.path)"
         >
           <el-icon :size="19"><component :is="item.icon" /></el-icon>
+          <span>{{ item.label }}</span>
+        </div>
+        <div class="cinema-rail-divider" aria-hidden="true" />
+        <div
+          v-for="item in extraNav"
+          :key="item.path"
+          class="cinema-rail-item cinema-rail-item--sm"
+          :class="{ active: isActive(item) }"
+          :title="item.title || item.label"
+          role="link"
+          tabindex="0"
+          @click="go(item.path)"
+          @keyup.enter="go(item.path)"
+        >
+          <el-icon :size="16"><component :is="item.icon" /></el-icon>
           <span>{{ item.label }}</span>
         </div>
         <div class="cinema-rail-spacer" />
@@ -104,7 +119,8 @@ import { debounce } from '@/utils/debounce'
 import { useRoute, useRouter } from 'vue-router'
 import {
   VideoCamera, Film, PriceTag, Collection, User, Star,
-  Setting, Refresh, Search, View, Hide
+  Setting, Refresh, Search, View, Hide,
+  CollectionTag, UserFilled, MagicStick, Tickets, Clock, Picture, TrendCharts, Trophy
 } from '@element-plus/icons-vue'
 import ConnectionDot from '@/components/cinema/ConnectionDot.vue'
 import { useLibraryStore } from '@/stores/library'
@@ -117,7 +133,8 @@ const availableModules = computed(() => lib.availableModules)
 const moduleKey = ref(lib.currentModule)
 const searchInput = ref(lib.keyword)
 
-const navItems = [
+// 主导航（原有 5 项，保持不动）
+const primaryNav = [
   { path: '/library', label: '影片库', icon: Film, match: ['Library'] },
   { path: '/categories', label: '类别', icon: PriceTag, match: ['Categories'] },
   { path: '/series', label: '系列', icon: Collection, match: ['Series'] },
@@ -125,8 +142,22 @@ const navItems = [
   { path: '/favorites', label: '喜好', icon: Star, match: ['Favorites'] }
 ]
 
+// 扩展入口（P3，2026-12-17）：LTX 三件套 + 片单 + 播放列表 + 观影队列 + 封面墙 + 榜单
+const extraNav = [
+  { path: '/jav/ltx', label: 'LTX 影片', icon: CollectionTag, match: ['LtxLibrary'], title: 'LTX 影片库（高清无码）' },
+  { path: '/jav/ltx-actors', label: 'LTX 演员', icon: UserFilled, match: ['LtxActors', 'LtxActorWorks'] },
+  { path: '/jav/ltx-gap', label: 'LTX 补全', icon: MagicStick, match: ['LtxGap', 'LtxPlaylists'] },
+  { path: '/playlists', label: '播放列表', icon: Tickets, match: ['Playlists'] },
+  { path: '/queues', label: '观影队列', icon: Clock, match: ['Queues'] },
+  { path: '/cover-wall', label: '封面墙', icon: Picture, match: ['CoverWall'] },
+  { path: '/jav/leaderboard', label: '排行榜', icon: TrendCharts, match: ['Leaderboard'] },
+  { path: '/jav/top250', label: 'Top250', icon: Trophy, match: ['Top250'] }
+]
+
 function isActive(item) {
-  return item.match.includes(route.name) || route.path.startsWith(item.path)
+  if (item.match.includes(route.name)) return true
+  // 路径前缀需按段边界匹配：/jav/ltx 不应命中 /jav/ltx-actors
+  return route.path === item.path || route.path.startsWith(item.path + '/')
 }
 
 function go(path) {

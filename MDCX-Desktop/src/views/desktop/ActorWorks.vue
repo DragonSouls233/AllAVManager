@@ -54,6 +54,7 @@ import { useLibraryStore } from '@/stores/library'
 import { getActor, getActorMovies } from '@/api'
 import { getActorAvatarUrlById, defaultAvatar } from '@/utils/media'
 import { decorateMovies, enrichStatus } from '@/utils/browse'
+import { buildPlayLocation } from '@/utils/playerPref'
 
 const PAGE = 60
 const route = useRoute()
@@ -61,7 +62,7 @@ const router = useRouter()
 const lib = useLibraryStore()
 
 const actorId = computed(() => Number(route.params.id))
-const module = computed(() => String(route.query.module || lib.currentModule || 'jav'))
+const module = computed(() => String(route.query.module || route.meta?.module || lib.currentModule || 'jav'))
 
 const movies = ref([])
 const total = ref(0)
@@ -131,7 +132,7 @@ function openDetail(movie) {
   router.push(`/movie/${module.value}/${movie.id}`)
 }
 function playMovie(movie) {
-  router.push(`/mpv/${module.value}/${movie.id}`)
+  router.push(buildPlayLocation(module.value, movie.id))
 }
 
 onMounted(() => {

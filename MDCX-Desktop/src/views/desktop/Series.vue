@@ -175,6 +175,7 @@ import { getAnimeSeries, getAnimeSeriesMovies, toggleAnimeFavoriteSeries } from 
 import { getModuleSeries, getModuleSeriesMovies } from '@/api'
 import { decorateMovies, normMedia, enrichStatus } from '@/utils/browse'
 import { vCoverFit, COVER_AR } from '@/utils/coverFit'
+import { buildPlayLocation } from '@/utils/playerPref'
 
 const PAGE = 48
 const router = useRouter()
@@ -323,7 +324,7 @@ function openDetail(movie) {
 }
 function playMovie(movie) {
   const mod = movie.module_type || lib.currentModule
-  router.push(`/mpv/${mod}/${movie.id}`)
+  router.push(buildPlayLocation(mod, movie.id))
 }
 function onImgErr(e) {
   e.target.style.visibility = 'hidden'

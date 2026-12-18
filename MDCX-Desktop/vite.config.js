@@ -68,6 +68,9 @@ export default defineConfig({
   },
   build: {
     rollupOptions: {
+      input: {
+        main: resolve(__dirname, 'index.html')
+      },
       output: {
         // 代码分割:将第三方依赖拆分为独立 chunk,提升缓存命中率与首屏加载速度
         manualChunks: {

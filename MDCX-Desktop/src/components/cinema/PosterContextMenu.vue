@@ -10,7 +10,7 @@
     >
       <div class="pcm-title" v-if="movie">{{ movie.code || movie.title || '影片' }}</div>
       <button class="pcm-item" type="button" @click="playMpv">
-        <span class="pcm-ico">▶</span> 原生播放器播放
+        <span class="pcm-ico">▶</span> 播放
       </button>
       <button class="pcm-item" type="button" @click="playExternal">
         <span class="pcm-ico">↗</span> 外部播放器打开
@@ -36,6 +36,7 @@ import { ElMessage } from 'element-plus'
 import { posterMenuState as state, hidePosterMenu, moduleOf } from '@/utils/posterMenu'
 import { setMovieViewStatus, getMoviePlayUrl } from '@/api/index'
 import { notifyViewStatusChanged } from '@/utils/browse'
+import { buildPlayLocation } from '@/utils/playerPref'
 
 const router = useRouter()
 const movie = computed(() => state.movie)
@@ -63,7 +64,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
 function playMpv() {
   if (!movie.value) return
-  router.push(`/mpv/${mod.value}/${movie.value.id}`)
+  router.push(buildPlayLocation(mod.value, movie.value.id))
   hide()
 }
 

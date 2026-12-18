@@ -366,6 +366,7 @@ class JavDBAppClient:
         username: Optional[str] = None,
         password: Optional[str] = None,
         token: Optional[str] = None,
+        use_v2: bool = True,
     ):
         self._auto_host = auto_host or (base_url == "auto")
         self._base: Optional[str] = None if self._auto_host else base_url.rstrip("/")
@@ -375,6 +376,11 @@ class JavDBAppClient:
         self._lang = lang
         self._device_uuid = str(uuid.uuid4())
         self._http: Optional[httpx.AsyncClient] = None
+        # 2026-12-18：v1.9.28 jdsignature 已被服务端拒绝（UpgradeRequired），
+        # 默认使用 X-JD v2 签名 + 匿名设备登记。use_v2=False 可回退旧签名（排障用）。
+        self._use_v2 = use_v2
+        self._v2_creds: Optional[dict] = None
+        self._v2_creds_lock: Optional[asyncio.Lock] = None
         # 登录态：预置 token 优先，其次落盘缓存，最后用账号密码登录
         self._username = (username or "").strip() or None
         self._password = password or None
@@ -391,6 +397,12 @@ class JavDBAppClient:
         返回最终 base url。自动选线失败回退官方镜像 _BASE_URL。
         """
         if self._base is not None:
+            return self._base
+        # 2026-12-18：v2 模式下跳过 v1 startup 自动选线——服务端已对 v1 探测
+        # 全部返回 UpgradeRequired，探测纯属浪费（实测 ~12s）。v2 默认域名
+        # jdforrepam.com 稳定，且客户端有 DeviceExpired 重试兜底。
+        if self._use_v2:
+            self._base = _BASE_URL
             return self._base
         from app.services.javdb_autohost import select_auto_host
 
@@ -437,6 +449,57 @@ class JavDBAppClient:
             "device_uuid": self._device_uuid,
         }
 
+    # --- X-JD v2 支持（2026-12-18）-----------------------------------------
+    async def _v2_device(self, force: bool = False) -> Optional[dict]:
+        """获取匿名设备凭据：内存 → 落盘 → 匿名登记。失败返回 None。"""
+        if self._v2_creds and not force:
+            return self._v2_creds
+        if self._v2_creds_lock is None:
+            self._v2_creds_lock = asyncio.Lock()
+        async with self._v2_creds_lock:
+            if self._v2_creds and not force:
+                return self._v2_creds
+            try:
+                from app.services.javdb_anon_client import (
+                    _load_device, _save_device,
+                )
+                from app.services.javdb_v2_signature import (
+                    APP_KEY, APP_KEY_ID, DEVICE_REGISTER_PATH, registration_headers,
+                )
+                if not force:
+                    cached = _load_device()
+                    if cached:
+                        self._v2_creds = cached
+                        return cached
+                c = await self._get_client()
+                headers, _, _ = registration_headers(method="POST", path=DEVICE_REGISTER_PATH)
+                r = await c.post(_BASE_URL + DEVICE_REGISTER_PATH, content=b"", headers=headers)
+                data = (r.json() or {}).get("data") or {}
+                did, dsec = data.get("device_id"), data.get("device_secret")
+                if not (did and dsec):
+                    log.warning("JavDB v2 设备登记失败: %s", str(data)[:120])
+                    return None
+                self._v2_creds = {"device_id": did, "device_secret": dsec}
+                _save_device(self._v2_creds)
+                log.info("JavDB v2 匿名设备登记成功")
+                return self._v2_creds
+            except Exception as e:  # noqa: BLE001
+                log.warning("JavDB v2 设备凭据获取失败: %s: %s", type(e).__name__, e)
+                return None
+
+    def _v2_headers(
+        self, creds: dict, method: str, path: str, query: str,
+        body: bytes, token: Optional[str] = None,
+    ) -> dict[str, str]:
+        from app.services.javdb_v2_signature import request_headers
+        h = request_headers(
+            device_id=creds["device_id"], device_secret=creds["device_secret"],
+            method=method, path=path, query=query, body=body, token=token,
+            language=self._lang, user_agent="Dart/3.14 (dart:io)",
+        )
+        h["Accept"] = "application/json"
+        return h
+
     async def login(
         self,
         username: Optional[str] = None,
@@ -452,6 +515,11 @@ class JavDBAppClient:
         if not user or not pwd:
             log.warning("JavDB App 登录跳过：未配置用户名/密码")
             return None
+
+        # ---- X-JD v2 登录（服务端要求图形验证码）----
+        if self._use_v2:
+            return await self._login_v2(user, pwd)
+
         base = await self.ensure_base()
         client = await self._get_client()
         ts = int(time.time())
@@ -498,6 +566,71 @@ class JavDBAppClient:
         log.info("JavDB App 登录成功: user=%s uid=%s", user, uid)
         return tk
 
+    async def _login_v2(
+        self, user: str, pwd: str, max_retry: int = 10
+    ) -> Optional[str]:
+        """X-JD v2 登录：验证码挑战 → OCR → 提交 → token。
+
+        服务端对纯密码登录返回 UpgradeRequired（实为"需要验证码"信号）。
+        """
+        import base64
+        from urllib.parse import urlencode
+        from app.services.javdb_login_v2 import CAPTCHA_PATH, LOGIN_PATH, _ocr
+
+        creds = await self._v2_device()
+        if not creds:
+            return None
+        client = await self._get_client()
+        for attempt in range(max_retry):
+            # 1) 取验证码（POST，公共参数做 form，body 即签名输入）
+            body = urlencode(sorted(self._public_params().items())).encode()
+            h = self._v2_headers(creds, "POST", CAPTCHA_PATH, "", body)
+            h["content-type"] = "application/x-www-form-urlencoded"
+            try:
+                cr = await client.post(_BASE_URL + CAPTCHA_PATH, content=body, headers=h)
+                ch = (cr.json() or {}).get("data") or {}
+            except Exception as e:  # noqa: BLE001
+                log.debug("v2 验证码获取失败: %s", type(e).__name__)
+                return None
+            if not ch.get("image") or not ch.get("captcha_key"):
+                log.debug("v2 验证码响应缺字段")
+                return None
+            # 2) OCR（可插拔）
+            answer = _ocr(base64.b64decode(ch["image"]))
+            if not answer:
+                log.warning("JavDB v2 验证码无法识别（%d/%d）", attempt + 1, max_retry)
+                continue
+            # 3) 提交登录
+            params = self._public_params()
+            params.update({
+                "username": user, "password": pwd,
+                "captcha_key": ch["captcha_key"], "captcha": answer,
+            })
+            body = urlencode(sorted(params.items())).encode()
+            h = self._v2_headers(creds, "POST", LOGIN_PATH, "", body)
+            h["content-type"] = "application/x-www-form-urlencoded"
+            try:
+                r = await client.post(_BASE_URL + LOGIN_PATH, content=body, headers=h)
+                env = r.json()
+            except Exception as e:  # noqa: BLE001
+                log.debug("v2 登录请求失败: %s", type(e).__name__)
+                return None
+            if str(env.get("success")) in ("1", "True", "true"):
+                data = env.get("data") or {}
+                tk = str(data.get("token") or data.get("access_token") or "").strip()
+                if tk:
+                    self._token = tk
+                    self._username = user
+                    self._password = pwd
+                    _PROCESS_TOKEN["token"] = tk
+                    _PROCESS_TOKEN["username"] = user
+                    _save_cached_token(tk, user)
+                    log.info("JavDB v2 登录成功（第 %d 次）", attempt + 1)
+                    return tk
+            log.debug("v2 登录未成功: action=%s（%d/%d）",
+                      env.get("action"), attempt + 1, max_retry)
+        return None
+
     async def _ensure_token(self) -> Optional[str]:
         """取登录 token：进程内 → 进程级共享 → 落盘缓存 → 账号密码登录。"""
         if self._token:
@@ -538,20 +671,31 @@ class JavDBAppClient:
         client = await self._get_client()
         last_err: Optional[Exception] = None
         relogged = False
+        v2_creds = await self._v2_device() if self._use_v2 else None
+        device_relogged = False
         for _ in range(self._retries + 1):
             token = await self._ensure_token() if auth else None
-            ts = int(time.time())
             q = self._public_params()
             if params:
                 q.update({k: str(v) for k, v in params.items() if v is not None})
-            url = f"{base}{path}?" + "&".join(f"{k}={v}" for k, v in q.items())
-            headers = {
-                "Accept": "application/json",
-                "accept-language": self._lang,
-                "jdsignature": make_signature(ts),
-            }
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
+
+            if self._use_v2 and v2_creds:
+                # v2：query 必须排序编码，且签名用完全相同的串
+                from urllib.parse import urlencode
+                query = urlencode(sorted(q.items()))
+                url = f"{base}{path}?" + query
+                form_body = urlencode(sorted(form.items())).encode() if form else b""
+                headers = self._v2_headers(v2_creds, method, path, query, form_body, token)
+            else:
+                ts = int(time.time())
+                url = f"{base}{path}?" + "&".join(f"{k}={v}" for k, v in q.items())
+                headers = {
+                    "Accept": "application/json",
+                    "accept-language": self._lang,
+                    "jdsignature": make_signature(ts),
+                }
+                if token:
+                    headers["Authorization"] = f"Bearer {token}"
             try:
                 if form is not None:
                     r = await client.request(method, url, headers=headers, data=dict(form))
@@ -570,6 +714,14 @@ class JavDBAppClient:
                 continue
             if not env.get("success"):
                 action = str(env.get("action") or "")
+                # v2 设备失效 ⇒ 强制重登设备一次并重试（不占传输重试）
+                if self._use_v2 and action == "DeviceExpired" and not device_relogged:
+                    log.info("JavDB v2 设备失效，重新登记后重试")
+                    fresh = await self._v2_device(force=True)
+                    if fresh:
+                        v2_creds = fresh
+                        device_relogged = True
+                        continue
                 # 登录态失效 ⇒ 清 token 重登一次（只一次，避免账号异常时死循环）
                 if (
                     auth and not relogged

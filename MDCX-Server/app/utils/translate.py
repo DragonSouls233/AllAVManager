@@ -79,6 +79,8 @@ class TranslateConfig:
     # 模型名(OpenAI/Claude 使用);None 表示由各 Translator 用自己的默认模型
     model: Optional[str] = None
     timeout: int = 30
+    # temperature；None=省略（推理模型强制省略，普通模型默认 0.3）
+    temperature: Optional[float] = 0.3
 
 
 class BaseTranslator(ABC):
@@ -105,7 +107,24 @@ class OpenAITranslator(BaseTranslator):
         # OpenAI 默认模型 gpt-4o-mini
         self.model = config.model or "gpt-4o-mini"
         self.timeout = config.timeout
-    
+        self.temperature = config.temperature
+
+    def _build_payload(self, prompt: str) -> dict:
+        """构造 chat/completions 请求体；推理模型省略 temperature。"""
+        from app.utils.llm_compat import temperature_for_model
+
+        payload: dict = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": "You are a professional translator."},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        t = temperature_for_model(self.model, self.temperature)
+        if t is not None:
+            payload["temperature"] = t
+        return payload
+
     async def translate(self, text: str) -> Optional[str]:
         """翻译文本"""
         if not text or not self.api_key:
@@ -124,14 +143,7 @@ Text: {text}"""
                         "Authorization": f"Bearer {self.api_key}",
                         "Content-Type": "application/json",
                     },
-                    json={
-                        "model": self.model,
-                        "messages": [
-                            {"role": "system", "content": "You are a professional translator."},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "temperature": 0.3,
-                    },
+                    json=self._build_payload(prompt),
                 )
                 response.raise_for_status()
                 data = response.json()

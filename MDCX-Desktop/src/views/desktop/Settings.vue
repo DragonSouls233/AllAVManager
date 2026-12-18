@@ -20,6 +20,16 @@
       </div>
       <div class="set-row">
         <div>
+          <div class="set-label">默认播放器</div>
+          <div class="set-desc">点「播放」时使用的播放器：网页播放器与 Web 端一致；mpv 为本地独立窗口（硬解零转码，适合 HEVC/10bit）</div>
+        </div>
+        <el-radio-group v-model="defaultPlayer" size="small" @change="onDefaultPlayer">
+          <el-radio-button value="web">网页播放器</el-radio-button>
+          <el-radio-button value="mpv">mpv 高性能</el-radio-button>
+        </el-radio-group>
+      </div>
+      <div class="set-row">
+        <div>
           <div class="set-label">关闭时最小化到托盘</div>
           <div class="set-desc">关闭后程序继续在后台运行；关闭此项则点 ✕ 直接退出</div>
         </div>
@@ -46,6 +56,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { setServerUrl } from '@/api'
 import { useAuthStore } from '@/stores/auth'
+import { getDefaultPlayer, setDefaultPlayer } from '@/utils/playerPref'
 
 const router = useRouter()
 const authStore = useAuthStore()
@@ -54,6 +65,12 @@ const serverUrl = ref(localStorage.getItem('serverUrl') || '')
 const nsfw = ref(localStorage.getItem('mdcx_nsfw') !== '0')
 const autoLaunch = ref(localStorage.getItem('mdcx_auto_launch') === '1')
 const closeToTray = ref(true)
+const defaultPlayer = ref(getDefaultPlayer())
+
+function onDefaultPlayer(val) {
+  setDefaultPlayer(val)
+  ElMessage.success(val === 'mpv' ? '已切换：默认使用 mpv 独立窗口播放' : '已切换：默认使用网页播放器')
+}
 
 function applyNsfw() {
   const root = document.documentElement

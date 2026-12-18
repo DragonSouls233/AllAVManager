@@ -339,14 +339,10 @@ const initArtplayer = (videoUrl) => {
     ],
   })
 
-  // 加载外挂字幕
+  // 加载外挂字幕（Artplayer 5 动态挂载必须走 subtitle.switch()：
+  // 直接 art.subtitle = {...} 会覆盖组件实例，fetch 永不发生、字幕静默失效）
   if (props.subtitleUrl) {
-    art.subtitle = {
-      url: props.subtitleUrl,
-      type: props.subtitleType,
-      encoding: 'utf-8',
-      style: getSubtitleStyle(),
-    }
+    applySubtitle(props.subtitleUrl)
   }
 
   art.on('ready', () => {
@@ -426,16 +422,23 @@ watch(
 
 // 外挂字幕：播放器创建后父组件才异步拿到字幕列表，故监听 URL 变化动态加载，
 // 不重建播放器（否则会打断播放/断点续播）。
+// 外挂字幕：播放器创建后父组件才异步拿到字幕列表，故监听 URL 变化动态加载，
+// 不重建播放器（否则会打断播放/断点续播）。
+// 🔴 动态挂载必须走 art.subtitle.switch()——Artplayer 5.4 dist 无 set subtitle
+//    拦截器，直接赋值会覆盖组件实例，导致字幕静默失效（2026-12-17 实测定位）。
+const applySubtitle = (url) => {
+  if (!art || !url) return
+  art.subtitle.switch(url, {
+    type: props.subtitleType || 'srt',
+    encoding: 'utf-8',
+    style: getSubtitleStyle(),
+  })
+}
+
 watch(
   () => props.subtitleUrl,
   (url) => {
-    if (!art || !url) return
-    art.subtitle = {
-      url,
-      type: props.subtitleType || 'srt',
-      encoding: 'utf-8',
-      style: getSubtitleStyle(),
-    }
+    if (url) applySubtitle(url)
   }
 )
 

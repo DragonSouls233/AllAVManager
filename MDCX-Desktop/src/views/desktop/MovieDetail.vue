@@ -17,6 +17,10 @@
           <h1 class="md-title">{{ title }}</h1>
           <span class="md-code">{{ code }}</span>
         </div>
+        <!-- 日文原片名（与 Web 详情对齐，通用接口字段 title_jp / original_title） -->
+        <div v-if="movie.title_jp || movie.original_title" class="md-title-jp">
+          {{ movie.title_jp || movie.original_title }}
+        </div>
 
         <!-- 版本角标（无码/中文/破解/4K） -->
         <div v-if="badges.length" class="md-badges">
@@ -213,6 +217,7 @@ import {
 } from '@/api'
 import { getAnimeMovie, getAnimeSeriesMovies, getAnimeMovies } from '@/api/anime'
 import { vCoverFit, COVER_AR } from '@/utils/coverFit'
+import { buildPlayLocation } from '@/utils/playerPref'
 
 const route = useRoute()
 const router = useRouter()
@@ -311,7 +316,7 @@ function onActorImgError(e) {
 
 /* ===== 播放 / 续播 ===== */
 function playFrom(start) {
-  router.push({ path: `/mpv/${module.value}/${movieId.value}`, query: { start } })
+  router.push(buildPlayLocation(module.value, movieId.value, { start }))
 }
 
 function resumePlay() {
@@ -360,7 +365,7 @@ function goDetail(m) {
 
 function goPlay(m) {
   const mod = m.module_type || module.value
-  router.push(`/mpv/${mod}/${m.id}`)
+  router.push(buildPlayLocation(mod, m.id))
 }
 
 /* ===== 数据加载 ===== */
@@ -577,6 +582,12 @@ loadPlaylistOptions()
   line-height: 1.35;
   color: var(--text-1, #e5e7eb);
   font-weight: 700;
+}
+.md-title-jp {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-3, #8b93a3);
 }
 .md-code {
   font-size: 12.5px;

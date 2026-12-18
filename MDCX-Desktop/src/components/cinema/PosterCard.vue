@@ -25,7 +25,7 @@
           loading="lazy"
           decoding="async"
           :class="{ 'is-mosaic': isMosaic }"
-          @error="failed = true"
+          @error="onImgError"
         />
         <div v-else class="poster-fallback">
           <el-icon><Picture /></el-icon>
@@ -69,7 +69,7 @@
 <script setup>
 import { ref, computed } from 'vue'
 import { Picture } from '@element-plus/icons-vue'
-import { getCoverSrc, getMovieVersionBadges } from '@/utils/media'
+import { getCoverSrc, getMovieVersionBadges, getServerBaseUrl } from '@/utils/media'
 import { isDesktop } from '@/config/flavor'
 import { useLibraryStore } from '@/stores/library'
 import { useUiStore } from '@/stores/ui'
@@ -103,7 +103,24 @@ function onHover(e) {
 }
 
 const failed = ref(false)
-const cover = computed(() => getCoverSrc(props.movie) || '')
+// 缩略图模式（ui.imageMode=thumbnail）：走后端通用 thumb/file（thumb_url/thumb.jpg → 回退 cover），
+// 加载失败时回退到普通封面，保证不出现空图占位。
+const thumbFailed = ref(false)
+const cover = computed(() => {
+  const m = props.movie
+  if (ui.imageMode === 'thumbnail' && !thumbFailed.value && m?.id) {
+    const mod = moduleName.value || 'jav'
+    return `${getServerBaseUrl()}/api/v1/movies/${m.id}/thumb/file?module=${encodeURIComponent(mod)}`
+  }
+  return getCoverSrc(m) || ''
+})
+function onImgError() {
+  if (ui.imageMode === 'thumbnail' && !thumbFailed.value) {
+    thumbFailed.value = true // 缩略图缺失 → 回退封面再试一次
+    return
+  }
+  failed.value = true
+}
 const title = computed(() => props.movie.title || props.movie.code || '未命名')
 const sub = computed(() => {
   const parts = []

@@ -38,7 +38,15 @@ export const useLibraryStore = defineStore('library', {
       no_chinese: '',         // 仅没中文（/jav/movies 独有参数 no_chinese=1）
       subtitle_state: '',     // has=有字幕 / none=无字幕
       info_state: '',         // complete=信息全 / incomplete=信息不全
-      solo: ''                // 仅单人作品
+      solo: '',               // 仅单人作品
+      // 通用接口（/movies）支持的扩展筛选（P1 工具栏）
+      is_favorite: '',        // 1=仅收藏 / ''=全部
+      letter: '',             // 番号首字母 A-Z / #
+      min_rating: '',         // 评分下限
+      max_rating: '',         // 评分上限
+      seed: '',               // 可复现随机种子（点「随机」换一个值）
+      tag_ids: '',            // 标签筛选：逗号分隔的标签 id（通用接口 tag_ids）
+      tag_mode: 'OR'          // 标签匹配模式：OR 任一 / AND 全部
     }
   }),
 
@@ -54,13 +62,17 @@ export const useLibraryStore = defineStore('library', {
     hasFilter(state) {
       const f = state.filter
       return !!(f.genre || f.series || f.actor || f.is_hd_uncensored || f.is_uncensored ||
-        f.is_chinese || f.no_chinese || f.subtitle_state || f.info_state || f.solo)
+        f.is_chinese || f.no_chinese || f.subtitle_state || f.info_state || f.solo ||
+        f.is_favorite || f.letter || f.min_rating || f.max_rating || f.tag_ids)
     },
     /** 高级筛选生效项数量（用于「筛选」按钮角标） */
     advancedFilterCount(state) {
       const f = state.filter
-      return [f.is_hd_uncensored, f.is_uncensored, f.is_chinese, f.no_chinese, f.subtitle_state,
+      let n = [f.is_hd_uncensored, f.is_uncensored, f.is_chinese, f.no_chinese, f.subtitle_state,
         f.info_state, f.solo].filter(v => v !== '' && v != null).length
+      if (f.min_rating !== '' || f.max_rating !== '') n += 1
+      if (f.tag_ids) n += 1
+      return n
     }
   },
 
@@ -81,7 +93,9 @@ export const useLibraryStore = defineStore('library', {
       this.filter = {
         genre: '', series: '', actor: '', sort: this.filter.sort,
         is_hd_uncensored: '', is_uncensored: '', is_chinese: '', no_chinese: '',
-        subtitle_state: '', info_state: '', solo: ''
+        subtitle_state: '', info_state: '', solo: '',
+        is_favorite: '', letter: '', min_rating: '', max_rating: '', seed: '',
+        tag_ids: '', tag_mode: 'OR'
       }
     },
 

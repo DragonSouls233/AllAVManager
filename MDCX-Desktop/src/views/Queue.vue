@@ -111,6 +111,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { VideoCamera, Clock, Flag, Download, Refresh } from '@element-plus/icons-vue'
 import { resolveCoverSrc } from '@/utils/media'
+import { isDesktop } from '@/config/flavor'
 import {
   getQueueStats, listQueueMovies, toggleQueueFlag, exportQueueCsv
 } from '@/api'
@@ -172,6 +173,11 @@ const toggle = async (item, field) => {
 const onCoverError = (item) => { item.cover_url = '' }
 
 const goDetail = (item) => {
+  // 桌面端详情路由为 /movie/:module/:id；web 端沿用 /:module/movies/:id
+  if (isDesktop) {
+    router.push(`/movie/${item.module}/${item.id}`)
+    return
+  }
   router.push(`/${item.module}/movies/${item.id}`)
 }
 

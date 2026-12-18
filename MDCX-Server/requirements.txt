@@ -105,6 +105,12 @@ onnxruntime>=1.19.0
 # ⚠️ mediapipe / onnxruntime 对 Python 3.14 轮子可能滞后，服务器若用 3.14 需确认有对应 wheel
 #    若装不上，可用: pip install -r requirements.txt --no-deps 跳过重量级包，再单独装能装的
 
+# --- JavDB App API v2 登录验证码 OCR（javdb_login_v2 / javdb_app_client._login_v2）---
+# 2026-12-18：服务端要求图形验证码登录，用 ddddocr 识别 5 位小写字母。
+# 依赖上面已有的 onnxruntime + opencv-python + Pillow；wheel 内嵌模型（~76MB），首次 import 会自动加载。
+# 装不上时：_ocr() 会回退 None，登录需外部 answer_cb 回调（人工/云端 OCR），刮削主链路降级。
+ddddocr>=1.6.1
+
 # --- 翻译工具（app.utils.translate，已在代码内 try/except 兜底，装不上自动回退 httpx）---
 # 注：googletrans==4.0.0rc1 强制依赖 httpx==0.13.3，与主线 httpx==0.28.1 冲突，已从依赖中移除；
 #     translate.py 检测到 import 失败会回退到 httpx 翻译，不影响主服务。如需启用可单独 pip install googletrans --pre。

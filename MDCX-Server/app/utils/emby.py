@@ -34,6 +34,32 @@ def build_media_browser_auth_header(
             f'DeviceId="MDCX", Version="{version}", Token="{token}"')
 
 
+def _image_content_type(name_or_url: str, raw: Optional[bytes] = None) -> str:
+    """按扩展名（或 magic bytes）推断图片 Content-Type。
+
+    2026-12-18：Emby/Jellyfin 的 ``Items/{id}/Images/Primary`` 端点在缺少
+    Content-Type 时可能拒绝或误判图片（参考 ref190-miyabi c95f36d 的同类修复）。
+    默认 image/jpeg，与多数头像来源一致。
+    """
+    from pathlib import Path
+
+    ext = Path(str(name_or_url).split("?", 1)[0]).suffix.lower()
+    mapping = {
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp",
+    }
+    if ext in mapping:
+        return mapping[ext]
+    if raw:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+            return "image/webp"
+        if raw.startswith(b"GIF87a") or raw.startswith(b"GIF89a"):
+            return "image/gif"
+    return "image/jpeg"
+
+
 def build_auth_headers(api_key: str, *, json_body: bool = False) -> dict[str, str]:
     """构造 Emby / Jellyfin 出向请求的统一鉴权头。
 
@@ -454,14 +480,17 @@ class EmbyClient:
         ) as client:
             try:
                 with open(path, 'rb') as f:
-                    response = await client.post(
-                        url,
-                        headers=build_auth_headers(self.api_key),
-                        content=f.read(),
-                    )
-                    response.raise_for_status()
-                    logger.info(f"Uploaded image to Emby: {item_id}")
-                    return True
+                    raw = f.read()
+                headers = build_auth_headers(self.api_key)
+                headers["Content-Type"] = _image_content_type(str(path), raw)
+                response = await client.post(
+                    url,
+                    headers=headers,
+                    content=raw,
+                )
+                response.raise_for_status()
+                logger.info(f"Uploaded image to Emby: {item_id}")
+                return True
             
             except Exception as e:
                 logger.error(f"Failed to upload image: {describe_emby_error(e)}")
@@ -531,10 +560,12 @@ class EmbyClient:
                     img_response = await client.get(image_url)
                     img_response.raise_for_status()
                     
-                    # 上传到 Emby
+                    # 上传到 Emby（带图片 Content-Type，避免 Emby 误判请求体）
+                    headers = build_auth_headers(self.api_key)
+                    headers["Content-Type"] = _image_content_type(image_url, img_response.content)
                     response = await client.post(
                         url,
-                        headers=build_auth_headers(self.api_key),
+                        headers=headers,
                         content=img_response.content,
                     )
                     response.raise_for_status()

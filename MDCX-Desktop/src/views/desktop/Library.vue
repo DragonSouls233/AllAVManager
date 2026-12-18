@@ -1,20 +1,40 @@
 <template>
   <section>
     <div class="cinema-page-head">
-      <h1 class="cinema-page-title">影片库</h1>
-      <span class="cinema-page-count">{{ lib.currentLabel }} · 共 {{ total }} 部</span>
+      <h1 class="cinema-page-title">{{ ltxOnly ? 'LTX 影片库' : '影片库' }}</h1>
+      <span class="cinema-page-count">{{ ltxOnly ? 'JAV · 高清无码（-LTX / -C-LTX）' : lib.currentLabel }} · 共 {{ total }} 部</span>
     </div>
 
     <!-- 筛选条：排序 + 当前维度筛选（保留可清除，绝不清空用户输入） -->
     <div class="cinema-filters">
-      <el-select v-model="sort" size="small" style="width: 150px" @change="reload">
+      <el-select v-model="sort" size="small" style="width: 170px" @change="reload">
         <el-option label="发行日期 ↓" value="-release_date" />
         <el-option label="发行日期 ↑" value="release_date" />
         <el-option label="评分 ↓" value="-rating" />
+        <el-option label="评分 ↑" value="rating" />
         <el-option label="番号 ↑" value="code" />
         <el-option label="番号 ↓" value="-code" />
+        <el-option label="播放最多 ↓" value="-play_count" />
+        <el-option label="最近播放 ↓" value="-last_played_at" />
+        <el-option label="时长 ↓" value="-duration" />
+        <el-option label="文件大小 ↓" value="-file_size" />
         <el-option label="最近加入" value="-created_at" />
       </el-select>
+
+      <!-- 首字母导航（通用接口支持 letter） -->
+      <el-select v-if="moduleName === 'jav'" v-model="lib.filter.letter" size="small" style="width: 92px" clearable placeholder="首字母" @change="reload">
+        <el-option v-for="c in LETTERS" :key="c" :label="c" :value="c === '#' ? '#' : c" />
+      </el-select>
+
+      <!-- 仅收藏（通用接口 is_favorite） -->
+      <el-button v-if="moduleName === 'jav'" size="small" :type="lib.filter.is_favorite ? 'primary' : ''" @click="toggleFavorite">
+        ★ 收藏
+      </el-button>
+
+      <!-- 随机：换一个 seed 触发可复现随机排序 -->
+      <el-button v-if="moduleName === 'jav'" size="small" @click="reshuffle" title="可复现随机排序">
+        🎲 随机
+      </el-button>
 
       <el-tag v-if="lib.keyword" type="primary" closable @close="clearKeyword">
         搜索：{{ lib.keyword }}
@@ -29,69 +49,115 @@
         演员：{{ lib.filter.actor }}
       </el-tag>
 
-      <!-- 高级筛选入口：仅 jav 模块后端支持全部维度，其余模块不显示以免误点 -->
-      <el-popover
-        v-if="lib.currentModule === 'jav'"
-        :visible="filterPanelOpen"
-        trigger="click"
-        placement="bottom-start"
-        :width="300"
-        popper-class="cinema-filter-popper"
-        @update:visible="filterPanelOpen = $event"
+      <!-- 高级筛选入口（drawer，对齐 Web）：仅 jav 模块后端支持全部维度，其余模块不显示以免误点 -->
+      <el-button
+        v-if="moduleName === 'jav' && !ltxOnly"
+        size="small"
+        class="cinema-filter-btn"
+        @click="openFilterDrawer"
       >
-        <template #reference>
-          <el-button size="small" class="cinema-filter-btn">
-            <el-icon style="margin-right: 4px"><Operation /></el-icon>
-            筛选
-            <span v-if="lib.advancedFilterCount" class="filter-count">{{ lib.advancedFilterCount }}</span>
-          </el-button>
-        </template>
+        <el-icon style="margin-right: 4px"><Operation /></el-icon>
+        筛选
+        <span v-if="lib.advancedFilterCount" class="filter-count">{{ lib.advancedFilterCount }}</span>
+      </el-button>
+      <el-drawer
+        v-model="filterPanelOpen"
+        title="高级筛选"
+        size="340px"
+        :append-to-body="true"
+        class="cinema-filter-drawer"
+      >
         <div class="filter-panel">
           <div class="filter-row">
             <label>版本</label>
-            <el-select v-model="lib.filter.is_hd_uncensored" size="small" clearable placeholder="全部" @change="reload">
+            <el-select v-model="lib.filter.is_hd_uncensored" size="small" clearable placeholder="全部">
               <el-option label="仅 LTX 高清无码" value="1" />
             </el-select>
           </div>
           <div class="filter-row">
             <label>码别</label>
-            <el-select v-model="lib.filter.is_uncensored" size="small" clearable placeholder="全部" @change="reload">
+            <el-select v-model="lib.filter.is_uncensored" size="small" clearable placeholder="全部">
               <el-option label="仅无码" value="1" />
             </el-select>
           </div>
           <div class="filter-row">
             <label>字幕</label>
-            <el-select v-model="lib.filter.subtitle_state" size="small" clearable placeholder="全部" @change="reload">
+            <el-select v-model="lib.filter.subtitle_state" size="small" clearable placeholder="全部">
               <el-option label="有字幕" value="has" />
               <el-option label="无字幕" value="none" />
             </el-select>
           </div>
           <div class="filter-row">
             <label>中字</label>
-            <el-select v-model="lib.filter.is_chinese" size="small" clearable placeholder="全部" @change="reload">
+            <el-select v-model="lib.filter.is_chinese" size="small" clearable placeholder="全部">
               <el-option label="仅中字" value="1" />
             </el-select>
           </div>
           <div class="filter-row">
             <label>人数</label>
-            <el-select v-model="lib.filter.solo" size="small" clearable placeholder="全部" @change="reload">
+            <el-select v-model="lib.filter.solo" size="small" clearable placeholder="全部">
               <el-option label="仅单人" value="1" />
             </el-select>
           </div>
           <div class="filter-row">
             <label>信息</label>
-            <el-select v-model="lib.filter.info_state" size="small" clearable placeholder="全部" @change="reload">
+            <el-select v-model="lib.filter.info_state" size="small" clearable placeholder="全部">
               <el-option label="信息完整" value="complete" />
               <el-option label="信息不全" value="incomplete" />
             </el-select>
           </div>
+          <div class="filter-row">
+            <label>评分</label>
+            <div class="rating-range">
+              <el-input-number
+                v-model="minRatingModel"
+                :min="0" :max="10" :step="0.5" :precision="1"
+                size="small" controls-position="right" placeholder="最低"
+              />
+              <span class="range-sep">–</span>
+              <el-input-number
+                v-model="maxRatingModel"
+                :min="0" :max="10" :step="0.5" :precision="1"
+                size="small" controls-position="right" placeholder="最高"
+              />
+            </div>
+          </div>
+          <div class="filter-row">
+            <label>标签</label>
+            <el-select
+              v-model="tagIdsModel"
+              multiple
+              collapse-tags
+              collapse-tags-tooltip
+              filterable
+              :loading="tagsLoading"
+              size="small"
+              placeholder="选择标签（可多选）"
+              style="width: 100%"
+            >
+              <el-option
+                v-for="t in tagOptions"
+                :key="t.id"
+                :label="t.movie_count ? `${t.name}（${t.movie_count}）` : t.name"
+                :value="t.id"
+              />
+            </el-select>
+          </div>
+          <div class="filter-row" v-if="tagIdsModel.length > 1">
+            <label>标签匹配</label>
+            <el-radio-group v-model="lib.filter.tag_mode" size="small">
+              <el-radio-button value="OR">任一匹配</el-radio-button>
+              <el-radio-button value="AND">全部匹配</el-radio-button>
+            </el-radio-group>
+          </div>
           <div class="filter-panel-foot">
             <el-button text size="small" type="primary" @click="resetAdvanced">重置筛选</el-button>
+            <el-button size="small" type="primary" @click="filterPanelOpen = false">完成</el-button>
           </div>
         </div>
-      </el-popover>
+      </el-drawer>
 
-      <el-tag v-if="lib.filter.is_hd_uncensored" closable @close="clearFilter('is_hd_uncensored')">LTX 高清</el-tag>
+      <el-tag v-if="!ltxOnly && lib.filter.is_hd_uncensored" closable @close="clearFilter('is_hd_uncensored')">LTX 高清</el-tag>
       <el-tag v-if="lib.filter.is_uncensored" closable @close="clearFilter('is_uncensored')">无码</el-tag>
       <el-tag v-if="lib.filter.subtitle_state" closable @close="clearFilter('subtitle_state')">
         字幕：{{ lib.filter.subtitle_state === 'has' ? '有' : '无' }}
@@ -104,7 +170,7 @@
     </div>
 
     <!-- 信息筛选快捷条（对齐 Web 影片库 info-tabs；仅 jav 后端支持全部维度） -->
-    <div v-if="lib.currentModule === 'jav'" class="cinema-info-tabs">
+    <div v-if="moduleName === 'jav' && !ltxOnly" class="cinema-info-tabs">
       <el-radio-group v-model="infoTab" size="small">
         <el-radio-button value="">全部</el-radio-button>
         <el-radio-button value="chinese">有中文</el-radio-button>
@@ -151,6 +217,11 @@
           <el-button size="small" :class="{ 'is-active': ui.posterMode === 'mosaic' }" @click="ui.setPosterMode('mosaic')">马赛克</el-button>
           <el-button size="small" :class="{ 'is-active': ui.posterMode === 'number_only' }" @click="ui.setPosterMode('number_only')">仅番号</el-button>
         </el-button-group>
+        <span class="viewbar-label" style="margin-left: 8px">图片</span>
+        <el-button-group>
+          <el-button size="small" :class="{ 'is-active': ui.imageMode === 'poster' }" @click="ui.setImageMode('poster')">封面</el-button>
+          <el-button size="small" :class="{ 'is-active': ui.imageMode === 'thumbnail' }" @click="ui.setImageMode('thumbnail')">缩略图</el-button>
+        </el-button-group>
       </div>
 
       <!-- 海报网格 -->
@@ -160,7 +231,7 @@
         </template>
         <PosterCard
           v-for="m in items"
-          :key="`${m.module_name || lib.currentModule}-${m.id}`"
+          :key="`${m.module_name || moduleName}-${m.id}`"
           :movie="m"
           @open="openDetail"
           @play="playMovie"
@@ -183,7 +254,9 @@ import PosterCard from '@/components/cinema/PosterCard.vue'
 import { enrichStatus } from '@/utils/browse'
 import { useLibraryStore } from '@/stores/library'
 import { useUiStore } from '@/stores/ui'
+import { buildPlayLocation } from '@/utils/playerPref'
 import { getJavMovies } from '@/api/jav'
+import { getMovies as getGeneralMovies, getTags } from '@/api'
 import { getFc2Movies } from '@/api/fc2'
 import { getMovies as getUncensoredMovies } from '@/api/uncensored'
 import { getChineseMovies } from '@/api/chinese'
@@ -191,7 +264,13 @@ import { getPornhubMovies } from '@/api/pornhub'
 import { getWesternMovies } from '@/api/western'
 import { getAnimeMovies } from '@/api/anime'
 
+const props = defineProps({
+  // LTX 影片库模式（/jav/ltx）：锁定 jav + 高清无码，不读写 store 的筛选，避免与普通影片库互相污染
+  ltxOnly: { type: Boolean, default: false }
+})
+
 const PAGE = 48
+const LETTERS = ['#', ...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('')]
 
 // 各模块列表接口形状一致（{total, items}），仅参数命名略有差异
 const FETCHERS = {
@@ -204,9 +283,23 @@ const FETCHERS = {
   anime: getAnimeMovies
 }
 
+// jav 专属筛选：通用 /movies 接口不支持，命中时回退到 /jav/movies（字段精简但筛选全）。
+// 其余情况一律走通用接口，拿到全字段（评分/日期/厂牌/时长/标签/图库…），与 Web 对齐。
+const JAV_ONLY_FILTERS = ['is_chinese', 'no_chinese', 'solo', 'info_state']
+function needsJavFallback(mod) {
+  if (mod !== 'jav') return false
+  return JAV_ONLY_FILTERS.some((k) => {
+    const v = lib.filter[k]
+    return v !== '' && v != null
+  })
+}
+
 const router = useRouter()
 const lib = useLibraryStore()
 const ui = useUiStore()
+
+// 当前生效模块：LTX 模式固定 jav，其余跟随 store
+const moduleName = computed(() => (props.ltxOnly ? 'jav' : lib.currentModule))
 
 const items = ref([])
 const total = ref(0)
@@ -222,13 +315,60 @@ let requestSeq = 0
 
 // 高级筛选字段变化时也要触发重新加载（仅 jav 模块用得上，其余为空串不影响）
 const ADV_KEYS = ['is_hd_uncensored', 'is_uncensored', 'subtitle_state', 'is_chinese', 'no_chinese', 'solo', 'info_state']
+// 通用接口扩展筛选（P1）：这些字段变化时也要 reload
+const EXTRA_KEYS = ['is_favorite', 'letter', 'min_rating', 'max_rating', 'seed', 'tag_ids', 'tag_mode']
 const filtersKey = computed(() => {
   const f = lib.filter
   return [
-    lib.currentModule, lib.keyword, f.genre, f.series, f.actor, sort.value,
-    ...ADV_KEYS.map(k => f[k])
+    moduleName.value, lib.keyword, f.genre, f.series, f.actor, sort.value,
+    ...ADV_KEYS.map(k => f[k]), ...EXTRA_KEYS.map(k => f[k])
   ].join('|')
 })
+
+// 评分区间（el-input-number 需要 number|undefined；store 里统一存字符串）
+const minRatingModel = computed({
+  get: () => (lib.filter.min_rating === '' || lib.filter.min_rating == null ? undefined : Number(lib.filter.min_rating)),
+  set: (v) => lib.applyFilter({ min_rating: v == null || Number.isNaN(v) ? '' : String(v) })
+})
+const maxRatingModel = computed({
+  get: () => (lib.filter.max_rating === '' || lib.filter.max_rating == null ? undefined : Number(lib.filter.max_rating)),
+  set: (v) => lib.applyFilter({ max_rating: v == null || Number.isNaN(v) ? '' : String(v) })
+})
+
+// 标签筛选（懒加载：首次打开筛选抽屉才拉标签列表）
+const tagOptions = ref([])
+const tagsLoading = ref(false)
+const tagsLoaded = ref(false)
+const tagIdsModel = computed({
+  get: () => String(lib.filter.tag_ids || '').split(',').filter(Boolean).map(Number),
+  set: (arr) => lib.applyFilter({ tag_ids: (arr || []).join(',') })
+})
+async function loadTagsOnce() {
+  if (tagsLoaded.value || tagsLoading.value) return
+  tagsLoading.value = true
+  try {
+    const res = await getTags({ module: 'jav', page: 1, page_size: 200 })
+    tagOptions.value = res?.items || (Array.isArray(res) ? res : [])
+    tagsLoaded.value = true
+  } catch {
+    tagOptions.value = []
+  } finally {
+    tagsLoading.value = false
+  }
+}
+function openFilterDrawer() {
+  filterPanelOpen.value = true
+  loadTagsOnce()
+}
+
+function toggleFavorite() {
+  lib.applyFilter({ is_favorite: lib.filter.is_favorite ? '' : '1' })
+}
+function reshuffle() {
+  // 随机种子：用当前时间生成，确保每次点击都换序；同时切到通用路径（jav 专属筛选会强制回退，
+  // 此时 seed 仍被 jav 接口忽略——属可接受降级，因 jav 专属筛选与随机同时用的场景极少）
+  lib.applyFilter({ seed: String(Date.now() % 100000) })
+}
 
 // 信息筛选快捷条（对齐 Web 影片库 info-tabs）：与 popover 共用同一组 lib.filter 字段
 const INFO_TAB_KEYS = ['is_chinese', 'no_chinese', 'is_uncensored', 'is_hd_uncensored', 'subtitle_state', 'solo', 'info_state']
@@ -269,9 +409,12 @@ const infoTab = computed({
 
 async function loadMore() {
   if (loading.value || !hasMore.value) return
-  const fetcher = FETCHERS[lib.currentModule]
+  const mod = moduleName.value
+  const useFallback = needsJavFallback(mod)
+  // jav 专属筛选命中 → 精简 jav 接口；否则 jav 走通用接口拿全字段
+  const fetcher = useFallback ? getJavMovies : (mod === 'jav' ? getGeneralMovies : FETCHERS[mod])
   if (!fetcher) {
-    error.value = `模块 ${lib.currentModule} 暂不支持浏览`
+    error.value = `模块 ${mod} 暂不支持浏览`
     return
   }
 
@@ -284,20 +427,43 @@ async function loadMore() {
     skip,
     limit: PAGE,
     sort: sort.value,
-    // uncensored 等部分模块使用 page/page_size 命名，多余参数后端忽略
+    // 通用接口用 page/page_size；精简 jav 接口用 skip/limit（多余参数后端忽略）
     page: Math.floor(skip / PAGE) + 1,
     page_size: PAGE
   }
-  if (lib.keyword) params.keyword = lib.keyword
+  if (mod === 'jav') params.module = 'jav'
+  if (lib.keyword) {
+    // 通用接口用 search；精简 jav 接口用 keyword（后端参数名不同）
+    if (mod === 'jav' && !useFallback) params.search = lib.keyword
+    else params.keyword = lib.keyword
+  }
   if (lib.filter.genre) params.genre = lib.filter.genre
   if (lib.filter.series) params.series = lib.filter.series
   if (lib.filter.actor) params.actor = lib.filter.actor
-  // 高级筛选：仅 jav 模块下推给后端（后端按参数名过滤，空串不传）
-  if (lib.currentModule === 'jav') {
+  // 高级筛选：空串不传。回退接口需要数字 bool；通用接口同样接受数字。
+  if (mod === 'jav') {
     const NUM_KEYS = ['is_hd_uncensored', 'is_uncensored', 'is_chinese', 'no_chinese', 'solo']
     for (const k of ADV_KEYS) {
       const v = lib.filter[k]
       if (v !== '' && v != null) params[k] = NUM_KEYS.includes(k) ? Number(v) : v
+    }
+  }
+  // LTX 影片库模式：强制锁定高清无码（覆盖 store 中同名字段，不改 store）
+  if (props.ltxOnly) params.is_hd_uncensored = 1
+  // P1 扩展筛选：仅通用接口路径支持（回退到 jav 精简接口时忽略）
+  if (!useFallback && mod === 'jav') {
+    if (lib.filter.is_favorite) params.is_favorite = true
+    if (lib.filter.letter) params.letter = lib.filter.letter
+    if (lib.filter.min_rating !== '') params.min_rating = Number(lib.filter.min_rating)
+    if (lib.filter.max_rating !== '') params.max_rating = Number(lib.filter.max_rating)
+    if (lib.filter.seed) {
+      params.seed = Number(lib.filter.seed)
+      // seed 存在时不传 sort，后端走可复现随机排序
+      delete params.sort
+    }
+    if (lib.filter.tag_ids) {
+      params.tag_ids = lib.filter.tag_ids
+      params.tag_mode = lib.filter.tag_mode || 'OR'
     }
   }
 
@@ -308,7 +474,7 @@ async function loadMore() {
     items.value = skip === 0 ? list : items.value.concat(list)
     total.value = res?.total ?? items.value.length
     hasMore.value = list.length >= PAGE
-    enrichStatus(list, lib.currentModule) // 批量补角标/进度（静默失败）
+    enrichStatus(list, mod) // 批量补角标/进度（静默失败）
   } catch (e) {
     if (seq !== requestSeq) return
     // 错误时保留已加载内容与全部筛选条件
@@ -341,6 +507,10 @@ function clearFilter(key) {
 function resetAdvanced() {
   const patch = {}
   for (const k of ADV_KEYS) patch[k] = ''
+  patch.min_rating = ''
+  patch.max_rating = ''
+  patch.tag_ids = ''
+  patch.tag_mode = 'OR'
   lib.applyFilter(patch)
   filterPanelOpen.value = false
   reload()
@@ -351,13 +521,13 @@ function setView(mode) {
 }
 
 function openDetail(movie) {
-  const mod = movie.module_name || lib.currentModule
+  const mod = movie.module_name || moduleName.value
   router.push(`/movie/${mod}/${movie.id}`)
 }
 
 function playMovie(movie) {
-  const mod = movie.module_name || lib.currentModule
-  router.push(`/mpv/${mod}/${movie.id}`)
+  const mod = movie.module_name || moduleName.value
+  router.push(buildPlayLocation(mod, movie.id))
 }
 
 onMounted(() => {
@@ -373,7 +543,7 @@ onMounted(() => {
 
 // keep-alive 缓存：从详情/mpv 返回时重刷角标与续播进度（限最近 600）
 onActivated(() => {
-  if (items.value.length) enrichStatus(items.value, lib.currentModule, 600)
+  if (items.value.length) enrichStatus(items.value, moduleName.value, 600)
 })
 
 onBeforeUnmount(() => {
@@ -391,6 +561,10 @@ watch(filtersKey, () => reload())
   font-size: 12px;
   color: var(--text-3);
 }
+
+.rating-range { display: flex; align-items: center; gap: 6px; }
+.rating-range :deep(.el-input-number) { width: 108px; }
+.range-sep { color: var(--text-3); }
 
 .cinema-filter-btn {
   background: var(--cinema-2);

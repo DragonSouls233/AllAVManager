@@ -65,6 +65,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getMovies } from '@/api'
 import { getServerBaseUrl, getMovieVersionBadges, versionBadgeType } from '@/utils/media'
+import { isDesktop } from '@/config/flavor'
 
 const router = useRouter()
 const items = ref([])
@@ -102,7 +103,13 @@ function onImageError(e, item) {
 }
 
 function openMovie(item) {
-  router.push({ name: 'MovieDetail', params: { id: item.id }, query: { module: item.module || 'jav' } })
+  const mod = item.module || 'jav'
+  // 桌面端详情路由为 /movie/:module/:id（无同形态 name 路由），web 端保持原名跳转
+  if (isDesktop) {
+    router.push(`/movie/${mod}/${item.id}`)
+    return
+  }
+  router.push({ name: 'MovieDetail', params: { id: item.id }, query: { module: mod } })
 }
 
 async function loadData() {

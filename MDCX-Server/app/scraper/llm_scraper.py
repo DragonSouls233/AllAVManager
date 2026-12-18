@@ -201,12 +201,19 @@ class LLMScraper:
                 last_error = None
                 for attempt in range(self.max_retry):
                     try:
-                        chat = await self.client.chat.completions.create(
-                            model=self.model,
-                            messages=messages,
-                            temperature=self.temperature,
-                            response_format={"type": "json_object"},
-                        )
+                        from app.utils.llm_compat import temperature_for_model
+
+                        kwargs: dict = {
+                            "model": self.model,
+                            "messages": messages,
+                            "response_format": {"type": "json_object"},
+                        }
+                        _temperature = temperature_for_model(self.model, self.temperature)
+                        # 推理模型（o1/o3/deepseek-reasoner/r1 等）不接受固定
+                        # temperature，省略该参数；普通模型行为不变（默认 0.3）。
+                        if _temperature is not None:
+                            kwargs["temperature"] = _temperature
+                        chat = await self.client.chat.completions.create(**kwargs)
                         text = chat.choices[0].message.content
                         if text:
                             text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
