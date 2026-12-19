@@ -124,6 +124,22 @@ _BIRTH_PLACE_RE = re.compile(
 _BACKGROUND_RE = re.compile(
     r"Background\s*:?\s*</span>\s*(?:<[^>]+>\s*)*([^<]{2,60})<", re.I
 )
+# 失效 slug 检测：PornHub 对已下线的演员页返回 200，但软重定向到列表页。
+# 用 canonical 指向 + h1 标题双重判定，避免把真实资料页误判成失效。
+_CANONICAL_RE = re.compile(
+    r'<link[^>]*rel="canonical"[^>]*href="([^"]+)"', re.I
+)
+_LIST_H1_TITLES = (
+    "top trending pornstars",      # /pornstars 列表页（实测 eufrat 重定向下）
+    "top pornstars and models",
+    "famous female pornstars",
+    "top pornstars",
+)
+
+# fetch_profile_ex 结果状态
+PROFILE_OK = "ok"
+PROFILE_GONE = "gone"      # slug 失效（软重定向到列表页）——不计失败、不报错
+PROFILE_ERROR = "error"    # 网络失败 / 真实解析失败——计入 failed
 
 
 # ────────────────────────── 纯函数：解析 ──────────────────────────
@@ -481,18 +497,69 @@ async def fetch_top_slugs(gender: str = "female", limit: int = 100,
     return [s for s, _ in entries]
 
 
-async def fetch_profile(slug: str, list_type: str = "pornstar",
-                        client=None) -> Optional[dict]:
-    """抓单个演员资料页。失败返回 None（由调用方计入失败数）。
+def is_gone_profile(html: str, slug: str, route: str) -> bool:
+    """判定资料页是否为「失效 slug 被软重定向到列表页」。
 
-    资料页路由跟着榜单走：职业榜用 `/pornstar/`，素人榜用 `/model/`。
+    🔴 2026-12-19：榜单里混有已下线的 slug（实测 `eufrat`/`eufrat` 类），
+    PornHub 对 `/pornstar/{slug}` 返回 200，但内容其实是 `/pornstars` 列表页
+    （canonical 指向列表页、h1 是「Top Trending Pornstars」）。
+    这类页不是网络失败也不是解析 bug，而是演员页已失效——必须和真实失败区分，
+    否则每轮抓取都会把它记成「资料页解析失败」，产生持续噪音且永远补不到数据。
+
+    判定（满足任一即视为失效，要求 canonical 与 h1 双重证据避免误伤）：
+      1. canonical 明确指向列表页（/pornstars、/models 等），而不是本 slug 的资料页；
+      2. h1 是已知列表页标题，且页面里没有本 slug 的可解析播放量。
+    """
+    if not html:
+        return False
+    expected = f"/{route}/{slug}".lower()
+    m = _CANONICAL_RE.search(html)
+    if m:
+        canonical = m.group(1).lower()
+        # canonical 指向本 slug 资料页 ⇒ 一定是有效页，直接排除误判
+        if expected in canonical:
+            return False
+        # canonical 指向榜单/列表页 ⇒ 失效软重定向
+        if canonical.rstrip("/").endswith(("/pornstars", "/models")) or "/pornstars?" in canonical:
+            return True
+    # 没有 canonical 时退回 h1 判定：列表页标题 + 取不到播放量
+    mh = _H1_RE.search(html)
+    if mh:
+        h1 = _strip_tags(mh.group(1)).strip().lower()
+        if any(title in h1 for title in _LIST_H1_TITLES) and parse_views(html) is None:
+            return True
+    return False
+
+
+async def fetch_profile_ex(slug: str, list_type: str = "pornstar",
+                           client=None) -> tuple[str, Optional[dict]]:
+    """抓单个演员资料页，返回 `(状态, 资料)`。
+
+    状态：`PROFILE_OK`（成功）/ `PROFILE_GONE`（slug 失效，优雅跳过）/
+    `PROFILE_ERROR`（网络或解析失败，计入 failed）。
     """
     route = "model" if list_type == "model" else "pornstar"
     url = f"https://www.pornhub.com/{route}/{slug}"
     html = await _fetch_html(url, client=client)
     if not html:
-        return None
-    return parse_profile(html)
+        return PROFILE_ERROR, None
+    if is_gone_profile(html, slug, route):
+        logger.info("[hotmap] %s 资料页已失效（软重定向到列表页），跳过", slug)
+        return PROFILE_GONE, None
+    prof = parse_profile(html)
+    if prof is None:
+        return PROFILE_ERROR, None
+    return PROFILE_OK, prof
+
+
+async def fetch_profile(slug: str, list_type: str = "pornstar",
+                        client=None) -> Optional[dict]:
+    """兼容旧接口：成功返回资料 dict，失效或失败均返回 None。
+
+    需要区分「失效」与「失败」的调用方请用 `fetch_profile_ex`。
+    """
+    _status, prof = await fetch_profile_ex(slug, list_type=list_type, client=client)
+    return prof
 
 
 # ────────────────────────── 落库 ──────────────────────────
@@ -668,7 +735,7 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
         result = {
             "status": "ok", "gender": gender, "snapshot_date": snapshot_date,
             "list_type": "both", "requested": limit, "found": 0,
-            "saved": 0, "failed": 0, "skipped": 0, "by_type": {},
+            "saved": 0, "failed": 0, "gone": 0, "skipped": 0, "by_type": {},
             "concurrency": workers, "force": bool(force),
             "errors": [], "started_at": started.isoformat(timespec="seconds"),
             "finished_at": None,
@@ -731,7 +798,7 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
         progress = {
             "running": True, "gender": gender, "requested": limit,
             "found": len(entries), "todo": len(ranked),
-            "saved": 0, "failed": 0, "by_type": {},
+            "saved": 0, "failed": 0, "gone": 0, "by_type": {},
             "skipped": result["skipped"],
             "concurrency": workers, "elapsed_sec": 0, "eta_sec": None,
             "in_flight": 0, "last_saved": "",
@@ -753,17 +820,23 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
         running_slugs: dict[str, str] = {}
 
         async def _fetch_one(_slug: str, _ptype: str, _rank: int):
-            """单个人：等并发额度 → 限速 sleep → 抓资料页。异常不外抛。"""
+            """单个人：等并发额度 → 限速 sleep → 抓资料页。异常不外抛。
+
+            返回 `(rank, slug, ptype, status, prof, cancelled)`；status 区分
+            成功 / 失效跳过 / 真实失败，避免失效 slug 污染 failed 和错误列表。
+            """
             async with sem:
                 if cancel_ev.is_set():
-                    return _rank, _slug, _ptype, None, True
+                    return _rank, _slug, _ptype, PROFILE_ERROR, None, True
                 await asyncio.sleep(delay)
                 try:
-                    prof = await fetch_profile(_slug, list_type=_ptype, client=client)
+                    status, prof = await fetch_profile_ex(
+                        _slug, list_type=_ptype, client=client
+                    )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("[hotmap] %s 抓取异常: %s", _slug, exc)
-                    prof = None
-                return _rank, _slug, _ptype, prof, cancel_ev.is_set()
+                    status, prof = PROFILE_ERROR, None
+                return _rank, _slug, _ptype, status, prof, cancel_ev.is_set()
 
         async def _write_progress(force: bool = False) -> None:
             """把进度写进同一个 session（另开连接会被 SQLite 写锁挡住）。"""
@@ -776,6 +849,7 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
             rate = done_n / elapsed if done_n and elapsed > 0 else 0
             progress.update({
                 "saved": result["saved"], "failed": result["failed"],
+                "gone": result["gone"],
                 "by_type": dict(result["by_type"]),
                 "elapsed_sec": int(elapsed),
                 "eta_sec": int(remain / rate) if rate > 0 else None,
@@ -812,17 +886,17 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
                     pending, return_when=asyncio.FIRST_COMPLETED, timeout=3,
                 )
                 for task in done:
-                    rank, slug, ptype, prof, _cancelled = task.result()
+                    rank, slug, ptype, status, prof, _cancelled = task.result()
                     running_slugs.pop(slug, None)
                     done_n += 1
                     # 因为取消而没来得及抓的，不算"失败"（否则停止后失败数会虚高）
                     if _cancelled and not prof:
                         continue
-                    if not prof:
-                        result["failed"] += 1
-                        if len(result["errors"]) < 10:
-                            result["errors"].append(f"{slug}({ptype}): 资料页解析失败")
-                    else:
+                    if status == PROFILE_GONE:
+                        # 演员页已失效（软重定向到列表页）：优雅跳过，不计失败、不报错。
+                        # 这是榜单数据质量问题，不是抓取失败，也不该反复出现在错误列表。
+                        result["gone"] += 1
+                    elif status == PROFILE_OK and prof:
                         await upsert_snapshot(
                             session,
                             snapshot_date=snapshot_date, slug=slug,
@@ -835,6 +909,11 @@ async def refresh_hotmap(gender: str = "female", limit: int = 100,
                         result["saved"] += 1
                         result["by_type"][ptype] = result["by_type"].get(ptype, 0) + 1
                         progress["last_saved"] = prof.get("name") or slug
+                    else:
+                        # 真实网络 / 解析失败：计入 failed 并记错误
+                        result["failed"] += 1
+                        if len(result["errors"]) < 10:
+                            result["errors"].append(f"{slug}({ptype}): 资料页解析失败")
 
                 if done and done_n % 20 == 0:
                     await session.commit()

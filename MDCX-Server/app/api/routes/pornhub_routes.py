@@ -2629,7 +2629,8 @@ async def hotmap_refresh(
     # 上一轮还在跑就直接 409：否则接口照样回「已开始」，用户看到的就是「点了没动静」
     if _hm._refresh_lock.locked():
         progress = await _hm.get_meta("progress") or {}
-        done = int(progress.get("saved") or 0) + int(progress.get("failed") or 0)
+        done = (int(progress.get("saved") or 0) + int(progress.get("failed") or 0)
+                + int(progress.get("gone") or 0))
         total = int(progress.get("found") or progress.get("requested") or 0)
         eta = progress.get("eta_sec")
         age = _hm._progress_age_sec(progress)
