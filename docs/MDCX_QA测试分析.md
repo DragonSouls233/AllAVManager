@@ -44,7 +44,7 @@ MDCX 是一套**本地媒体资产管理 + 刮削 + 播放**一体化系统：�
 - **补刮死循环陷阱**：空字段分级 critical(title/release_date) / normal(plot/genre/actor/cover/studio) / optional(其余)；默认 `skip_complete=True` 只放行 critical 缺失，补刮成功须更新 `scraped_at`。绝不可全标 critical（否则 rating/tag 等源不提供字段会无限重扫）。
 
 ### 1.4 部署模型（高风险环节）
-- 开发机 `G:\MDCX\MDCX-Server`，服务器 `192.168.10.110:8420`，通过 SMB 映射 `L:` = `E:\MDCX-Server` **只读**。
+- 开发机 `G:\MDCX\MDCX-Server`，服务器 `192.168.10.120:8420`，通过 SMB 映射 `L:` = `E:\MDCX-Server` **只读**。
 - 向 `L:` 写会 `Permission denied` / `readonly database`，**不是进程占用**，部署须服务器侧手动复制。
 - 前端构建统一用 `vite.config.web.js`（输出 `G:\MDCX\MDCX-Server\static`），**绝不用 `npm run build`（那是 electron exe）**。
 - 构建前须重命名旧 `static` 防脏目录；部署到服务器须整目录覆盖（不能只覆盖 index.html），否则旧 `index-*.js` 与新主 chunk hash 不匹配→白屏。

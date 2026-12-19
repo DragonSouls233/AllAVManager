@@ -12,7 +12,7 @@
 | 角色 | 位置 | 服务地址 | 说明 |
 |------|------|----------|------|
 | **开发机**（修复与验证） | `G:\MDCX\` | `http://127.0.0.1:8420` | 代码修复在这里做，**服务端应常驻运行**用于验证。数据目录 `G:\MDCX\MDCX-Server\data\` |
-| **服务器**（生产） | `192.168.10.110` | `http://192.168.10.110:8420` | **测试绝不修改服务器**。数据目录 `E:\MDCX-Server\data\` |
+| **服务器**（生产） | `192.168.10.120` | `http://192.168.10.120:8420` | **测试绝不修改服务器**。数据目录 `E:\MDCX-Server\data\` |
 | **L: 映射** | 本机 | — | `L:\` = 服务器 `E:\MDCX-Server` **只读**映射。可直查服务器代码与数据，**只读不写** |
 
 - 登录：`admin` + 密码 `ACx36O1i9eHXkGdbaV4uDA`（双机一致，存于各机 `data/.auth_password`；若失效从该文件读取）。
@@ -26,7 +26,7 @@
 - 建议结构：
   - `G:\MDCX\QA-Tests\cross_verify.py` — 交叉验证主脚本（API 直测 + 本地/只读文件检查，Python 标准库，可独立运行）
   - `G:\MDCX\QA-Tests\reports\` — 每轮报告输出（命名含时间戳，如 `report_20260814_16.json/md`）
-- 脚本参数建议：`--dev-url http://127.0.0.1:8420 --server-url http://192.168.10.110:8420 --dev-root G:\MDCX\MDCX-Server --server-root L:\ --report reports/report_YYYYMMDD_HH.json`
+- 脚本参数建议：`--dev-url http://127.0.0.1:8420 --server-url http://192.168.10.120:8420 --dev-root G:\MDCX\MDCX-Server --server-root L:\ --report reports/report_YYYYMMDD_HH.json`
 - 每轮退出码：全部通过 0；任一项 FAIL 返回 1（供定时任务/告警感知）。
 
 ## 三、QA 核心红线（发现即算 Bug）
@@ -134,7 +134,7 @@ QA 必须验证的疑点：
 ```
 ## 环境
 - 开发机: http://127.0.0.1:8420 可达/不可达
-- 服务器: http://192.168.10.110:8420 可达/不可达
+- 服务器: http://192.168.10.120:8420 可达/不可达
 ## 交叉对比表（dev / server）
 | 测试项 | 模块 | dev | server | 结论 |
 |--------|------|-----|--------|------|
