@@ -104,6 +104,15 @@ async def merge_actors(
     if not source_actors:
         return {"error": "所有 source 演员都不存在"}
 
+    # 2026-12-22（C2 演员合并 guard，来自 ref190-miyabi）：
+    # 跨语言（假名 vs 汉字）且无包含关系的名字，判为不同人，拒绝自动合并。
+    # 防止「りな」与「里奈」被误并入同一演员，污染演员库。
+    from app.utils.actor_name_utils import cross_language_merge_reason
+    for s in source_actors:
+        reason = cross_language_merge_reason(canonical.name, s.name)
+        if reason:
+            return {"error": f"拒绝自动合并：{reason}（请人工确认后操作）"}
+
     # 1) 别名合并（JavBoss 风格：source.name 作为 canonical 别名）
     #    注意：跳过含逗号的 source.name —— 那类行是「多演员合一名」的脏数据
     #    （如「春陽モカ,新井リマ」），若拆分写入 alias 会把其他演员名也挂到 canonical 名下，

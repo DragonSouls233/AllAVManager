@@ -75,6 +75,10 @@ from app.crawlers import javarchive, avfan
 # avwho（2026-12-01 从 ref190-miyabi 移植）：/product/{code} 直连，ld+json 权威演员表 + 竖版海报
 from app.crawlers import avwho
 
+# avwikidb（2026-12-22 D1，从 ref43 移植）：__NEXT_DATA__ 真实演员/厂牌/系列；
+# 当前 CF 403，已在 provider.DISABLED_CRAWLERS 默认禁用，待过盾出口后启用
+from app.crawlers import avwikidb
+
 __all__ = [
     "BaseCrawler",
     "ScrapeResult",
@@ -136,6 +140,7 @@ __all__ = [
     "javdb_new",
     "missav",
     "theporndb_movies",
+    "avwikidb",
     "pornhub",
     # 兜底源：官方 webmasters JSON 接口（不碰 HTML / JS Challenge）
     "pornhub_api",

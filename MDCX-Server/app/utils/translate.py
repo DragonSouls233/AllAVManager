@@ -98,8 +98,22 @@ class BaseTranslator(ABC):
 
 
 class OpenAITranslator(BaseTranslator):
-    """OpenAI 翻译器"""
-    
+    """OpenAI 翻译器
+
+    2026-12-22：加入 LLM 拒答识别与加固重试（来自 ref43 `47a26f7`）。
+    模型可能“200 + 一段拒答说明”，此前会被当成译文写进 NFO。
+    """
+
+    # 拒答时首次之后额外重试次数（单字段最多 4 次请求）。
+    REFUSAL_RETRY_TIMES = 3
+    # 拒答重试加固后缀：换措辞跳出同一条拒答路径，禁止输出致歉/解释。
+    _REFUSAL_HARDENING_SUFFIX = (
+        "\n\n[Correction] Your previous reply was a refusal notice, not a translation. "
+        "Now return the translation only. Do not apologize, do not explain, do not mention "
+        "policies or safety. If a word looks sensitive, transliterate it verbatim instead of "
+        "commenting on it. Output must be exactly the translated text and nothing else."
+    )
+
     def __init__(self, config: TranslateConfig):
         self.config = config
         self.api_key = _normalize_api_key(config.api_key)
@@ -109,8 +123,11 @@ class OpenAITranslator(BaseTranslator):
         self.timeout = config.timeout
         self.temperature = config.temperature
 
-    def _build_payload(self, prompt: str) -> dict:
-        """构造 chat/completions 请求体；推理模型省略 temperature。"""
+    def _build_payload(self, prompt: str, temperature: Optional[float] = None) -> dict:
+        """构造 chat/completions 请求体；推理模型省略 temperature。
+
+        temperature 显式传入时用于拒答重试的递增温度；推理模型同样省略。
+        """
         from app.utils.llm_compat import temperature_for_model
 
         payload: dict = {
@@ -120,36 +137,71 @@ class OpenAITranslator(BaseTranslator):
                 {"role": "user", "content": prompt},
             ],
         }
-        t = temperature_for_model(self.model, self.temperature)
+        t = temperature_for_model(self.model, self.temperature if temperature is None else temperature)
         if t is not None:
             payload["temperature"] = t
         return payload
 
     async def translate(self, text: str) -> Optional[str]:
-        """翻译文本"""
+        """翻译文本；拒答识别后加固重试，仍失败返回 None（上层保留原文）。"""
         if not text or not self.api_key:
             return None
-        
+        from app.utils.llm_refusal import detect_translation_refusal
+
         prompt = f"""Translate the following text from {self.config.source_lang} to {self.config.target_lang}.
 Only output the translation result, no explanations.
 
 Text: {text}"""
 
+        attempts = self.REFUSAL_RETRY_TIMES + 1
+        last_summary = ""
         try:
             async with _new_client(timeout=self.timeout) as client:
-                response = await client.post(
-                    f"{self.api_base}/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=self._build_payload(prompt),
-                )
-                response.raise_for_status()
-                data = response.json()
-                
-                return data["choices"][0]["message"]["content"].strip()
-        
+                for attempt in range(1, attempts + 1):
+                    retry_prompt = prompt if attempt == 1 else prompt + self._REFUSAL_HARDENING_SUFFIX
+                    # 温度随重试递增：采样路径变了，才有机会跳出同一条拒答。
+                    temperature = min(self.temperature + 0.15 * (attempt - 1), 1.0)
+                    response = await client.post(
+                        f"{self.api_base}/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {self.api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=self._build_payload(retry_prompt, temperature=temperature),
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    choice = (data.get("choices") or [{}])[0]
+                    message = choice.get("message") or {}
+                    # OpenAI 兼容接口把拒答放在 refusal 字段，content 可能为空。
+                    content = message.get("content") or ""
+                    if not content.strip():
+                        content = message.get("refusal") or ""
+                    # content_filter 中断：正文被截断，不可当译文使用。
+                    finish_reason = choice.get("finish_reason")
+                    if finish_reason == "content_filter" and not content.strip():
+                        logger.warning("OpenAI translate content_filter 拦截，跳过该字段")
+                        return None
+
+                    translated = (content or "").strip()
+                    verdict = detect_translation_refusal(
+                        translated,
+                        source_text=text,
+                        target_language=self.config.target_lang,
+                    )
+                    if not verdict.is_refusal:
+                        return translated
+                    last_summary = verdict.summary()
+                    if attempt < attempts:
+                        logger.warning(
+                            "LLM 拒答重试 (%d/%d): %s",
+                            attempt,
+                            self.REFUSAL_RETRY_TIMES,
+                            last_summary,
+                        )
+            logger.error("LLM 拒答用尽重试，保留原文: %s", last_summary)
+            return None
+
         except Exception as e:
             # 展开底层原因（铁律：str(TimeoutError()) 是空串，必须带类型名）
             logger.error("OpenAI translate error [%s]: %s", type(e).__name__, e)

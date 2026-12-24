@@ -61,6 +61,7 @@ class PosterEnhancerService:
         enable_watermark: bool = True,
         watermark_position: str = "bottom-right",
         session=None,
+        keyword: str = "",
     ) -> str:
         """增强海报：下载高清 + 添加水印
 
@@ -71,6 +72,7 @@ class PosterEnhancerService:
             enable_watermark: 是否添加水印
             watermark_position: 水印位置
             session: 可选数据库会话
+            keyword: 番号/日文标题，用于 Jubei 辅助搜索 ASIN（默认空）
 
         Returns:
             增强后海报的本地路径；失败时返回原始 poster_url
@@ -79,7 +81,7 @@ class PosterEnhancerService:
 
         try:
             # 1. 下载海报（优先 Amazon Japan 高清源）
-            image_data = await self._download_poster(poster_url, movie_id)
+            image_data = await self._download_poster(poster_url, movie_id, keyword)
             if not image_data:
                 logger.warning(f"海报下载失败: movie_id={movie_id}")
                 return poster_url
@@ -142,10 +144,11 @@ class PosterEnhancerService:
             logger.error(f"Pillow 处理失败: {e}", exc_info=True)
             return False
 
-    async def _download_poster(self, url: str, movie_id: int) -> Optional[bytes]:
+    async def _download_poster(self, url: str, movie_id: int, keyword: str = "") -> Optional[bytes]:
         """下载海报图片
 
         若启用 Amazon Japan 源且原 URL 看似 Amazon 风格，将尝试更高质量的变体；
+        2026-12-22（D2）若启用 Jubei 辅助搜索，先用番号/标题换 ASIN 再拼 Amazon 封面候选。
         失败时回退到原 URL。
         """
         config = get_config()
@@ -154,6 +157,8 @@ class PosterEnhancerService:
         candidates = []
         if config.poster_enhancer.amazon_japan_source:
             candidates.extend(self._derive_amazon_hq_urls(url))
+        if getattr(config.poster_enhancer, "jubei_search", False) and keyword:
+            candidates.extend(await self._amazon_candidates_from_jubei(keyword))
         candidates.append(url)
 
         for candidate in candidates:
@@ -174,6 +179,20 @@ class PosterEnhancerService:
                 logger.warning(f"海报下载失败: {candidate}, {e}")
                 continue
         return None
+
+    async def _amazon_candidates_from_jubei(self, keyword: str) -> list[str]:
+        """Jubei 搜索 ASIN → Amazon 封面候选（默认关闭，需日本节点）。"""
+        from app.services import jubei
+
+        items = await jubei.search_jubei(keyword)
+        if not items:
+            return []
+        out: list[str] = []
+        for item in items[:3]:
+            for candidate in jubei.amazon_image_candidates(item.asin):
+                if candidate not in out:
+                    out.append(candidate)
+        return out
 
     def _derive_amazon_hq_urls(self, url: str) -> list[str]:
         """从 Amazon 图片 URL 派生更高质量的变体
@@ -347,6 +366,7 @@ class PosterEnhancerService:
                     movie.poster_url,
                     ",".join(movie_type),
                     session=session,
+                    keyword=str(getattr(movie, "number", "") or ""),
                 )
 
                 if enhanced_path != movie.poster_url:

@@ -15,6 +15,7 @@ from app.config.manager import get_config, get_config_manager
 from app.utils.module_helper import get_module_model, get_module_session
 from app.services.face_crop import get_face_cropper, crop_movie_poster
 from app.services.websocket import emit_log
+from app.utils.ssrf_guard import SSRFError, validate_url
 
 router = APIRouter()
 
@@ -104,6 +105,13 @@ async def crop_poster(req: CropRequest, module: str = "jav"):
     source = req.source_url or movie.cover_url
     if not source:
         raise HTTPException(status_code=400, detail="影片无封面图，无法裁剪")
+
+    # 2026-12-22：SSRF 防护，用户指定的远程源图 URL 必须校验
+    if source.startswith("http"):
+        try:
+            validate_url(source)
+        except SSRFError as e:
+            raise HTTPException(status_code=400, detail=f"源图 URL 不安全: {e}")
 
     # 本地化处理
     local_source = source

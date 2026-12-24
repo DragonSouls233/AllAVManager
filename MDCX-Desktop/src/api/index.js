@@ -131,6 +131,10 @@ export const scrapeByCode = (code, sources = null) =>
 export const playMovie = (id) => api.get(`/movies/${id}/play`)
 export const getMoviePlayUrl = (id, protocol = 'http') => api.get(`/movies/${id}/play/external`, { params: { protocol } })
 export const getPlayerRemuxInfo = (id, module = 'jav') => api.get(`/player/${id}/remux-info`, { params: { module } })
+// 2026-12-22 D6/D7：分集识别 + 虚拟 MP4 连播
+export const getPlayerMultipartInfo = (id, module = 'jav') => api.get(`/player/${id}/multipart-info`, { params: { module } })
+export const getPlayerVirtualFileUrl = (id, module = 'jav') =>
+  `/api/v1/player/${id}/virtual-file?module=${encodeURIComponent(module)}`
 export const getMovieCodecInfo = (id) => api.get(`/movies/${id}/codec-info`)
 export const getRelatedMovies = (id) => api.get(`/movies/${id}/related`)
 export const scanMovies = (directory) => api.get('/movies/scan', { params: { directory } })

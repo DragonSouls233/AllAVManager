@@ -169,3 +169,31 @@ def clean_alias_parens(alias: str) -> Optional[str]:
         return None
     # 规则2/3: 去括号及之后所有内容，只留括号前名字
     return base
+
+
+def cross_language_merge_reason(name_a: str, name_b: str) -> str | None:
+    """跨语言不同人合并防护（2026-12-22，来自 ref190-miyabi guard）。
+
+    当两个名字：① 一个是纯假名、另一个是纯汉字；② 归一化后互不包含；
+    ③ 名字长度都足够（≥2），判为跨语言不同人，返回拒绝原因；否则 None。
+
+    注意：这是**保守**规则，只拦最明显的假名/汉字混搭误合并。日文名本身
+    常含汉字（如「三上悠亜」），不会被误判；罗马字/中文名混合也不在此列。
+    """
+    a, b = (name_a or "").strip(), (name_b or "").strip()
+    if not a or not b:
+        return None
+    na, nb = normalize_actor_name(a), normalize_actor_name(b)
+    if not na or not nb or len(na) < 2 or len(nb) < 2:
+        return None
+    a_kana, b_kana = is_pure_kana(na), is_pure_kana(nb)
+    if a_kana == b_kana:
+        return None  # 同为假名或同为汉字，不拦
+    if na in nb or nb in na:
+        return None  # 有包含关系，可能是同一人的不同写法
+    # 🔴 关键收紧：日文名常由汉字 + 假名读音组成（如「三上悠亜」↔「みかみゆあ」），
+    # 只凭假名/汉字差异就拦会误伤同一人。仅当**两边都是短名（≤4字）**时才判
+    # 跨语言不同人——短名缺乏读音对应关系，误合并风险最高。
+    if len(na) > 4 or len(nb) > 4:
+        return None
+    return f"跨语言不同名（假名/汉字短名）：{a} vs {b}"

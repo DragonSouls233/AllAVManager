@@ -624,6 +624,12 @@ def normalize_srt(raw: bytes) -> tuple[str, dict]:
         fixes.append("bom")
         text = text.lstrip("\ufeff")
     if "\r" in text:
+        # 2026-12-22（D4，ref43 `47a26f7` 同期）：某些源返回 `\r\r\n`
+        # （CR-CR-LF），若按常规顺序 replace 会变成两个 `\n`，在正文中间
+        # 多出空行、破坏 SRT 块结构。先把 `\r\r\n` 整体归一为单个 `\n`。
+        if "\r\r\n" in text:
+            fixes.append("cr_cr_lf")
+            text = text.replace("\r\r\n", "\n")
         text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     # 零宽字符：U+200B/200C/2060/FEFF 一律删除（正文与时间轴都清）；

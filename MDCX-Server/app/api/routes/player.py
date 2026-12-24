@@ -786,3 +786,78 @@ async def serve_remux_file(
     out = Path(result["path"])
     media_type = "video/mp4" if out.suffix.lower() == ".mp4" else "video/x-matroska"
     return _stream_file_with_range(request, out, media_type=media_type)
+
+
+# ===== 多段片 / 虚拟 MP4（2026-12-22 D6/D7） =====
+
+@router.get("/{movie_id}/multipart-info")
+async def get_multipart_info(
+    movie_id: int,
+    module: str = Query("jav", description="模块名: jav/fc2/uncensored/chinese/western/pornhub"),
+):
+    """识别当前影片是否属于分集组，并给出虚拟 MP4 连播入口。
+
+    成组条件：同目录、去分集标记后 stem 相同、至少两段且段号唯一。
+    无标记文件、重复段号（同一片多容器）都不会误并。
+    """
+    from app.services import multipart_video
+
+    movie = await _get_movie(module, movie_id)
+    if not movie.file_path:
+        raise HTTPException(status_code=400, detail="影片无关联文件")
+    src = Path(movie.file_path)
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="视频文件不存在")
+
+    parts = multipart_video.discover_group(src)
+    info = {
+        "movie_id": movie_id,
+        "is_multipart": len(parts) > 1,
+        "part_count": len(parts),
+        "parts": [
+            {"name": p.name, "part": multipart_video.part_info(p)[1]}
+            for p in parts
+        ],
+    }
+    if len(parts) > 1:
+        info["virtual_url"] = (
+            f"/api/v1/player/{movie_id}/virtual-file?module={quote(module)}"
+        )
+    return info
+
+
+@router.get("/{movie_id}/virtual-file")
+async def serve_virtual_file(
+    movie_id: int,
+    request: Request,
+    force: bool = Query(False, description="强制重新拼接（忽略缓存）"),
+    module: str = Query("jav", description="模块名: jav/fc2/uncensored/chinese/western/pornhub"),
+):
+    """把分集组拼成单个虚拟 MP4 后流式输出（原文件不改动）。"""
+    from app.services import multipart_video
+
+    movie = await _get_movie(module, movie_id)
+    if not movie.file_path:
+        raise HTTPException(status_code=400, detail="影片无关联文件")
+    src = Path(movie.file_path)
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="视频文件不存在")
+
+    parts = multipart_video.discover_group(src)
+    if len(parts) < 2:
+        raise HTTPException(status_code=400, detail="当前影片不属于分集组")
+
+    try:
+        result = multipart_video.request_virtual_remux(parts, force=force)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    if result["mode"] == "error":
+        return JSONResponse(
+            status_code=415,
+            content={
+                "mode": "error",
+                "message": "分集拼接失败，请用系统播放器打开原文件",
+                "reason": result["reason"],
+            },
+        )
+    return _stream_file_with_range(request, Path(result["path"]), media_type="video/mp4")

@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import errno
+import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -681,6 +683,69 @@ _job_seq = 0
 _record_lock: asyncio.Lock | None = None
 _record_loop: Any = None
 
+# 2026-12-22（D5，来自 ref30-Javdex 字幕任务恢复）：批量任务快照落盘，
+# 进程重启后把中断的 queued/running 标记为 failed，避免前端长期显示"运行中"。
+def _jobs_snapshot_path() -> Path:
+    env = os.getenv("MDCX_DATA_DIR") or os.getenv("SCRAPER_DATA_DIR")
+    root = Path(env) if env else Path(__file__).resolve().parents[1] / "data"
+    if not root.is_absolute():
+        root = Path(__file__).resolve().parents[2] / root
+    return root / "subtitle_jobs.json"
+
+
+def _persist_jobs() -> None:
+    """把当前任务快照写入磁盘（同步、轻量，失败不影响主流程）。"""
+    try:
+        path = _jobs_snapshot_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = {jid: job.to_dict() for jid, job in _JOBS.items()}
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[subtitle] 任务快照写入失败: %s", exc)
+
+
+def _restore_jobs() -> None:
+    """模块加载时恢复任务快照；中断的任务标记为 failed。"""
+    path = _jobs_snapshot_path()
+    if not path.is_file():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8") or "{}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[subtitle] 任务快照读取失败，忽略: %s", exc)
+        return
+    for jid, snap in data.items():
+        if not isinstance(snap, dict):
+            continue
+        status = snap.get("status")
+        if status in ("queued", "running"):
+            snap["status"] = "failed"
+            snap["finished_at"] = time.time()
+            snap["message"] = "服务重启导致字幕任务中断"
+            snap["items"] = snap.get("items") or []
+        # 重建一个轻量 BatchJob 承载历史（不恢复 breaker/上下文）
+        try:
+            job = BatchJob(
+                id=str(jid), module=snap.get("module", "jav"),
+                total=int(snap.get("total") or 0),
+                concurrency=int(snap.get("concurrency") or 1),
+                overwrite=bool(snap.get("overwrite", False)),
+            )
+            job.status = str(snap.get("status", "failed"))
+            job.done = int(snap.get("done") or 0)
+            job.ok = int(snap.get("ok") or 0)
+            job.skipped = int(snap.get("skipped") or 0)
+            job.failed = int(snap.get("failed") or 0)
+            job.started_at = float(snap.get("started_at") or time.time())
+            job.finished_at = snap.get("finished_at")
+            job.items = list(snap.get("items") or [])
+            _JOBS[job.id] = job
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("[subtitle] 恢复任务 %s 失败: %s", jid, exc)
+
+
+_restore_jobs()
+
 
 class BatchBusy(RuntimeError):
     """同模块已有任务在跑。"""
@@ -709,6 +774,7 @@ def _evict_jobs() -> None:
     finished = [key for key, job in _JOBS.items() if job.status in ("done", "cancelled", "failed")]
     while len(finished) > JOB_HISTORY:
         _JOBS.pop(finished.pop(0), None)
+    _persist_jobs()
 
 
 def _active_job(module: str) -> BatchJob | None:

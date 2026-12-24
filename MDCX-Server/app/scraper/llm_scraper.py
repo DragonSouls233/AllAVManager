@@ -214,9 +214,20 @@ class LLMScraper:
                         if _temperature is not None:
                             kwargs["temperature"] = _temperature
                         chat = await self.client.chat.completions.create(**kwargs)
-                        text = chat.choices[0].message.content
-                        if text:
-                            text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+                        choice = chat.choices[0]
+                        message = choice.message
+                        # 2026-12-22：OpenAI 兼容接口把拒答放在 refusal 字段，
+                        # content 可能为空；content_filter 中断时正文被截断，
+                        # 两种情况都不能当有效 JSON 解析，按本次失败处理并重试。
+                        finish_reason = getattr(choice, "finish_reason", None)
+                        text = getattr(message, "content", None) or ""
+                        if not text.strip():
+                            text = getattr(message, "refusal", None) or ""
+                        if finish_reason == "content_filter":
+                            raise ValueError("LLM content_filter 拦截，响应被截断")
+                        if not text.strip():
+                            raise ValueError("LLM 返回空内容（含 refusal 字段为空）")
+                        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
                         return self._parse_response(text)
 
                     except Exception as e:

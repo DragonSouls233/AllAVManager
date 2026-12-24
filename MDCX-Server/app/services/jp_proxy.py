@@ -54,6 +54,7 @@ JP_DOMAINS = (
     "mgstage.com",
     "fc2-content.com",
     "seesaawiki.jp",   # 素人女优 wiki（部分内容按地区限制）
+    "jubei.jp",        # 2026-12-22 D2：Amazon ASIN 辅助检索，需日本出口
 )
 
 #: 日本节点监听端口段（与内置 xray 的 18920/18921 刻意错开）。

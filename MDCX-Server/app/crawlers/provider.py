@@ -91,6 +91,11 @@ DISABLED_CRAWLERS: set[str] = {
     #   与其留着 0 命中拖慢每次刮削、污染熔断，不如禁用；站点若要复活需
     #   同时改 URL 格式 + 番号前缀 + 年龄门 cookie + 新页面解析（非小改）。
     "s1style",
+    # 🔴 2026-12-22（D1）实测：avwikidb.com 直连与现有 socks 代理均返回
+    #   Cloudflare 403 "Just a moment..."，拿不到 __NEXT_DATA__。
+    #   爬虫/解析器已落地，但默认禁用，避免每条 JAV 刮削都白跑一轮挑战页并污染熔断器；
+    #   配好过盾出口后从本集合移除即可启用。
+    "avwikidb",
 }
 
 

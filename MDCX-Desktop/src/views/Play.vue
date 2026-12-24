@@ -761,7 +761,8 @@ import {
 import ArtplayerVideo from '@/components/ArtplayerVideo.vue'
 import {
   getMovie, getMoviePlayUrl, playWithMpv as mpvPlay, updateMovie,
-  getPlayerConfig, getPlayerRemuxInfo, listChapters, addChapter, updateChapter, deleteChapter,
+  getPlayerConfig, getPlayerRemuxInfo, getPlayerMultipartInfo,
+  listChapters, addChapter, updateChapter, deleteChapter,
   autoDetectChapters, generateChapterThumbnails,
   listGifs, generateGif, deleteGif,
   listSubtitles, checkSubtitleQuality,
@@ -1436,6 +1437,16 @@ const loadVideo = async () => {
     } else {
       const res = await getMoviePlayUrl(route.params.id, currentProtocol.value)
       url = res.play_url
+    }
+    // 2026-12-22 D6/D7：分集片优先走虚拟 MP4 连播（原文件不改动）
+    try {
+      const mp = await getPlayerMultipartInfo(route.params.id, mod)
+      if (mp?.is_multipart && mp.virtual_url) {
+        url = `${getServerBaseUrl()}${mp.virtual_url}`
+      }
+    } catch (e) {
+      // 分集识别失败不影响单文件播放
+      console.warn('multipart-info 查询失败，回退单文件', e)
     }
     // 收口：直接赋值响应式 videoUrl，由 <ArtplayerVideo> watch 自动重建播放器
     videoUrl.value = url

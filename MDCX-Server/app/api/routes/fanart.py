@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.crawlers.fanart import FanartCrawler
 from app.db.database import get_session
 from app.utils.module_helper import get_module_model, get_module_session
+from app.utils.ssrf_guard import SSRFError, validate_url
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -94,6 +95,12 @@ async def download_movie_fanart(
             status_code=400,
             detail="fanart.tv 集成未启用或 API key 未配置",
         )
+    # 2026-12-22：SSRF 防护，用户指定的图片 URL 必须校验
+    if payload.image_url:
+        try:
+            validate_url(payload.image_url)
+        except SSRFError as e:
+            raise HTTPException(status_code=400, detail=f"图片 URL 不安全: {e}")
     try:
         result = await crawler.download_and_apply_background(
             movie_id,

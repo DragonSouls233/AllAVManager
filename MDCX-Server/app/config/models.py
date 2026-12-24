@@ -829,6 +829,7 @@ class PosterEnhancerConfig(BaseModel):
     watermark_template: str = Field(default="{movie_type}", title="水印模板")
     enable_4k_upscale: bool = Field(default=False, title="启用 4K 超分提升")
     amazon_japan_source: bool = Field(default=True, title="使用 Amazon Japan 源")
+    jubei_search: bool = Field(default=False, title="启用 Jubei 辅助搜索 Amazon（需日本节点）")
 
 
 class ProxyPlayConfig(BaseModel):

@@ -312,6 +312,31 @@ class ScraperEngine:
             if isinstance(r, ScrapeResult) and r.is_valid()
         ]
 
+        # 🔴 2026-12-22（C1 番号一致性校验，来自 12-18/12-21 遗留 P1）：
+        # 源返回的结果若携带**明确不同**的番号，说明抓到了别的片，必须剔除，
+        # 否则错片数据会经 merge 污染入库。番号为空/无返回时不否决（很多源
+        # 只给标题），交由 is_valid() 的 has_content 判定。
+        # 注意：这里是整条剔除而非字段级丢弃——番号错片意味着整条元数据都不可信。
+        if valid_results:
+            from app.utils.code_verify import reverse_code_check
+            consistent = []
+            for r in valid_results:
+                got_code = (getattr(r, "code", "") or "").strip()
+                if got_code and not reverse_code_check(number, got_code)[0]:
+                    logger.warning(
+                        "番号一致性校验剔除错片: 期望=%s 源=%s 返回=%s",
+                        number, r.source, got_code,
+                    )
+                    continue
+                consistent.append(r)
+            if consistent:
+                valid_results = consistent
+            else:
+                logger.warning(
+                    "番号一致性校验剔除全部候选（期望=%s），保留原始结果避免刮削归零",
+                    number,
+                )
+
         if not valid_results:
             record_scrape("failure", time.monotonic() - _started)
             return None

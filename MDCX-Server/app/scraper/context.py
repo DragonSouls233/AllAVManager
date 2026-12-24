@@ -51,6 +51,8 @@ class ScrapeContext:
     headers_pool: dict[str, dict] = field(default_factory=dict)
     # 创建时间戳（用于超时统计）
     created_at: float = 0.0
+    # 本地视频文件路径（2026-12-22：供 ThePornDB pHash 兜底使用，可选）
+    video_path: Optional[str] = None
     # 是否由本上下文"拥有"http_client（决定是否在 __aexit__ 时关闭）
     _owns_client: bool = False
 

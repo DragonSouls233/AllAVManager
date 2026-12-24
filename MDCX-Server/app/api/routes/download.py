@@ -28,6 +28,7 @@ from app.services.unified_manager import (
     resolve_download_path,
 )
 from app.utils.logger import get_logger
+from app.utils.ssrf_guard import SSRFError, validate_url
 
 logger = get_logger(__name__)
 router = APIRouter(prefix="/download", tags=["下载管理"])
@@ -193,6 +194,11 @@ async def list_engines():
 @router.get("/info")
 async def get_url_info(url: str = Query(..., description="要查询的 URL")):
     """获取 URL 信息（不下载）"""
+    # 2026-12-22：SSRF 防护，拒绝内网/本地/云元数据地址
+    try:
+        validate_url(url)
+    except SSRFError as e:
+        raise HTTPException(status_code=400, detail=f"URL 不安全: {e}")
     factory = get_downloader_factory()
     info = await factory.get_info(url)
     if not info:

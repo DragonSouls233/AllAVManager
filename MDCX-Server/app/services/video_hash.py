@@ -22,11 +22,17 @@ logger = logging.getLogger(__name__)
 
 try:
     import imagehash
-    from PIL import Image
     _HASH_OK = True
 except ImportError:
     _HASH_OK = False
-    logger.warning("imagehash/Pillow not installed; video hash disabled")
+    logger.warning("imagehash not installed; legacy whash disabled")
+
+try:
+    from PIL import Image
+    _PIL_OK = True
+except ImportError:
+    _PIL_OK = False
+    logger.warning("Pillow not installed; video hash disabled")
 
 
 def _ffmpeg_path() -> Optional[str]:
@@ -223,3 +229,109 @@ class VideoHashDB:
     @property
     def count(self) -> int:
         return len(self._hashes)
+
+
+# ===========================================================================
+# ThePornDB pHash（2026-12-22，来自 ref43 `1caab71`）
+# 与 ThePornDB/namer 的 PHASH 方案对齐：25 帧(5x5)拼图 → 64x64 灰度 DCT-II
+# → 左上 8x8 与中位数比较 → 64bit 十六进制指纹。纯 NumPy/Pillow，无新增依赖。
+# ===========================================================================
+
+_PGRID_COLUMNS = 5
+_PGRID_ROWS = 5
+_PFRAME_COUNT = _PGRID_COLUMNS * _PGRID_ROWS
+_PFRAME_WIDTH = 160
+_PHASH_SIZE = 8
+_PHASH_IMAGE_SIZE = 64
+_COS_CACHE: dict[int, object] = {}
+
+
+def _phash_cos_matrix(size: int):
+    """DCT-II 余弦矩阵（按行展开），整体尺度不影响与中位数的大小比较。"""
+    cached = _COS_CACHE.get(size)
+    if cached is not None:
+        return cached
+    k = __import__("numpy").arange(size)[:, None]
+    n = __import__("numpy").arange(size)[None, :]
+    matrix = __import__("numpy").cos(__import__("numpy").pi * (2 * n + 1) * k / (2 * size))
+    _COS_CACHE[size] = matrix
+    return matrix
+
+
+def image_phash(image) -> str:
+    """按 namer / imagehash.phash 参数计算单张图片的 64bit pHash。"""
+    import numpy as np
+
+    grayscale = (
+        image.convert("RGB")
+        .resize((_PHASH_IMAGE_SIZE, _PHASH_IMAGE_SIZE), Image.Resampling.BILINEAR)
+        .convert("L")
+    )
+    pixels = np.asarray(grayscale, dtype=np.float64)
+    matrix = _phash_cos_matrix(_PHASH_IMAGE_SIZE)
+    dct = matrix @ pixels @ matrix.T
+    low_freq = dct[:_PHASH_SIZE, :_PHASH_SIZE]
+    median = float(np.median(low_freq))
+    bits = (low_freq > median).flatten()
+    value = 0
+    for bit in bits:
+        value = (value << 1) | int(bool(bit))
+    return f"{value:016x}"
+
+
+def phash_hamming_distance(left: str, right: str) -> int:
+    """计算两个十六进制 pHash 的汉明距离；格式异常返回 64。"""
+    try:
+        return (int(left, 16) ^ int(right, 16)).bit_count()
+    except (TypeError, ValueError):
+        return 64
+
+
+async def compute_video_phash(video_path: str) -> tuple[str, int] | None:
+    """计算视频的 (phash_hex, duration_seconds)；不可用时返回 None。
+
+    用 ffmpeg 提取 5x5 网格的 25 帧（按 fps 采样，覆盖全片），拼图后计算 pHash。
+    时长通过 ffprobe 获取（若可用），否则返回 0。
+    注：pHash 只用 numpy/Pillow，不依赖 imagehash，故不受 _HASH_OK 门控。
+    """
+    if not _PIL_OK:
+        return None
+    tmp_dir = tempfile.mkdtemp(prefix="videophash_")
+    try:
+        # 采样 25 帧：fps=0.5 最多取 25 帧（约覆盖前 50s）；对短视频足够，
+        # 对长视频也在全片不同位置取样，避免只取片头。
+        frames = await extract_frames(video_path, tmp_dir, frame_interval=0.5, max_frames=_PFRAME_COUNT)
+        if len(frames) < _PFRAME_COUNT:
+            return None
+        images = []
+        for fp in frames:
+            im = Image.open(fp).convert("RGB")
+            target_h = max(2, int(round(im.height * _PFRAME_WIDTH / im.width / 2)) * 2)
+            images.append(im.resize((_PFRAME_WIDTH, target_h), Image.Resampling.BICUBIC))
+        cell_w = max(im.width for im in images)
+        cell_h = max(im.height for im in images)
+        sheet = Image.new("RGB", (cell_w * _PGRID_COLUMNS, cell_h * _PGRID_ROWS))
+        for idx, im in enumerate(images):
+            row, col = divmod(idx, _PGRID_COLUMNS)
+            sheet.paste(im, (col * cell_w, row * cell_h))
+        phash = image_phash(sheet)
+        # 时长：ffprobe（可选），失败返回 0 表示"未知"，上层按未知处理
+        duration = 0
+        ffprobe = shutil.which("ffprobe")
+        if ffprobe:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    ffprobe, "-v", "error", "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1", video_path,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+                duration = int(float(out.decode().strip() or 0))
+            except Exception:
+                duration = 0
+        return phash, duration
+    except Exception as e:
+        logger.warning("compute_video_phash failed for %s: %s", video_path, e)
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
