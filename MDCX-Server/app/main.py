@@ -37,7 +37,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, HTMLResponse, Response, JSONResponse
 
-from app.config.manager import get_config, get_config_manager, CONFIG_FILE
+from app.config.manager import get_config, get_config_manager, CONFIG_FILE, DATA_DIR
 from app.utils.logger import get_logger, setup_logging
 from app.utils.media_helpers import path_reachable, filter_reachable
 from app.middleware.performance import apply_performance_middleware, get_request_cache
@@ -109,9 +109,13 @@ async def _run_module_scan(module_name: str, scanner) -> dict:
 # 自动整理定时任务调度器（在 lifespan 中初始化，关闭时停止）
 _auto_organize_scheduler = None
 
+# 定期数据库 ANALYZE 后台任务
+_db_analyze_task = None
+
 # 配置监视：记录上一次生效的媒体目录与 config.yaml 修改时间
 _last_applied_media_dirs: list[str] = []
 _config_mtime: float | None = None
+_scheduler_jobs_mtime: float | None = None
 
 
 async def _watch_config_and_rescan(poll_interval: int = 5) -> None:
@@ -119,7 +123,8 @@ async def _watch_config_and_rescan(poll_interval: int = 5) -> None:
 
     这样在 GUI 工具里绑定/修改媒体目录后无需重启服务端即可生效。
     """
-    global _last_applied_media_dirs, _config_mtime
+    global _last_applied_media_dirs, _config_mtime, _scheduler_jobs_mtime
+    import json
     from app.api.routes.import_ import auto_scan_media_dirs
 
     # 初始化已生效的媒体目录
@@ -134,10 +139,34 @@ async def _watch_config_and_rescan(poll_interval: int = 5) -> None:
         except OSError:
             _config_mtime = None
 
-    logger.info(f"配置监视器已启动，监视文件: {CONFIG_FILE}")
+    jobs_file = DATA_DIR / "scheduler_jobs.json"
+    if jobs_file.exists():
+        try:
+            _scheduler_jobs_mtime = jobs_file.stat().st_mtime
+        except OSError:
+            _scheduler_jobs_mtime = None
+
+    logger.info(f"配置监视器已启动，监视文件: {CONFIG_FILE}, {jobs_file}")
 
     while True:
         await asyncio.sleep(poll_interval)
+        # 定时任务声明文件热更新（独立于 config.yaml，无需重启调度器）
+        try:
+            if jobs_file.exists():
+                jm = jobs_file.stat().st_mtime
+                if _scheduler_jobs_mtime is not None and jm != _scheduler_jobs_mtime:
+                    _scheduler_jobs_mtime = jm
+                    raw = json.loads(jobs_file.read_text(encoding="utf-8"))
+                    jobs = raw.get("jobs", []) if isinstance(raw, dict) else raw
+                    if isinstance(jobs, list):
+                        from app.tasks.scheduled import get_scheduled_task_manager
+                        res = get_scheduled_task_manager().sync_from_config(jobs)
+                        logger.info(f"定时任务配置热更新: {res}")
+            else:
+                _scheduler_jobs_mtime = None
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"定时任务配置热更新失败: {e}")
+
         try:
             if not CONFIG_FILE.exists():
                 continue
@@ -178,11 +207,41 @@ async def _watch_config_and_rescan(poll_interval: int = 5) -> None:
             logger.error(f"配置监视器异常: {e}")
 
 
+async def _db_analyze_loop(interval_seconds: int = 6 * 3600, budget_seconds: float = 20.0) -> None:
+    """定期 SQLite ANALYZE（F2 接线）：按时间预算逐表续跑，避免大库维护阻塞请求。
+
+    `run_batched_analyze` 会在每个库旁落盘进度文件，服务中断后下次自动续跑；
+    仅更新查询统计信息，不锁业务表写入。
+    """
+    from app.config.manager import DATA_DIR
+    from app.services.db_maintenance import run_batched_analyze
+
+    # 启动后先等 60s 避开启动峰值，再进入 6 小时周期
+    await asyncio.sleep(min(interval_seconds, 60))
+    while True:
+        db_dir = DATA_DIR / "database"
+        if not db_dir.is_dir():
+            continue
+        for db_file in sorted(db_dir.glob("*.db")):
+            try:
+                res = await asyncio.to_thread(
+                    run_batched_analyze, db_file, budget_seconds=budget_seconds
+                )
+                if res.get("processed"):
+                    logger.info(
+                        "数据库 ANALYZE 进度: %s 本轮 %d 表，完成=%s",
+                        db_file.name, len(res["processed"]), res.get("finished"),
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("数据库 ANALYZE 失败 %s: %s", db_file.name, e)
+        await asyncio.sleep(interval_seconds)
+
+
 @asynccontextmanager
 async def _lifespan_impl(app: FastAPI):
     """应用生命周期管理（实现体；异常兜底见下方 lifespan 包装器）"""
     # 全局声明必须在函数开头(在 startup/shutdown 中都会用到)
-    global _auto_organize_scheduler
+    global _auto_organize_scheduler, _db_analyze_task
 
     # 启动时
     config = get_config()
@@ -560,6 +619,14 @@ async def _lifespan_impl(app: FastAPI):
     except Exception as e:
         logger.warning(f"配置监视器启动失败: {e}")
 
+    # 定期数据库 ANALYZE（按预算分批续跑，避免大库阻塞请求）
+    try:
+        global _db_analyze_task
+        _db_analyze_task = asyncio.create_task(_db_analyze_loop())
+        logger.info("定期数据库维护任务已计划启动（60s 后首跑，每 6 小时一次）")
+    except Exception as e:
+        logger.warning(f"定期数据库维护启动失败: {e}")
+
     # 启动内置 Xray 代理管理器（v6：如果有节点则自动拉起 xray）
     try:
         from app.services.proxy_manager import get_proxy_manager
@@ -617,6 +684,18 @@ async def _lifespan_impl(app: FastAPI):
         logger.info("自动备份已停止")
     except Exception as e:
         logger.warning(f"自动备份停止失败: {e}")
+
+    # 定期数据库 ANALYZE 任务
+    try:
+        if _db_analyze_task is not None:
+            _db_analyze_task.cancel()
+            try:
+                await _db_analyze_task
+            except asyncio.CancelledError:
+                pass
+            _db_analyze_task = None
+    except Exception as e:
+        logger.warning(f"定期数据库维护停止失败: {e}")
 
     # 自动整理定时任务(AsyncIOScheduler.shutdown 是同步方法)
     try:
@@ -1089,6 +1168,12 @@ def create_app() -> FastAPI:
     # If-None-Match / If-Modified-Since → 304 处理，使「换封面 / 换头像」后
     # 浏览器立即拿到新图（详见 image_cache.py 文件头）。
     # 非图片、无 ETag、非 200、非 GET/HEAD 一律原样透传，不影响 CORS 预检。
+    # 写操作限流（只读豁免、强制刮削仍受控；默认 300 次/分钟，环境变量可调）
+    # 位于 AuthMiddleware 内层、ImageRevalidationMiddleware 外层：
+    # 认证通过的写请求先计入限流，只读浏览/图片缓存不受影响。
+    from app.middleware.write_rate_limit import WriteRateLimitMiddleware
+    app.add_middleware(WriteRateLimitMiddleware)
+
     from app.middleware.image_cache import ImageRevalidationMiddleware
     app.add_middleware(ImageRevalidationMiddleware)
 

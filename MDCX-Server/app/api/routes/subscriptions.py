@@ -32,6 +32,47 @@ async def _subs_session(module: str = "jav") -> AsyncSession:
     return await get_module_session(module)
 
 
+# ============================================================================
+# JavDB 检测护栏（F0-2 接线）
+# ============================================================================
+
+@router.get("/javdb-guard/status")
+async def javdb_guard_status():
+    """查看 JavDB 检测批次/停用冷却状态。"""
+    return online_svc.guard_status_dict()
+
+
+@router.post("/javdb-guard/start-batch")
+async def javdb_guard_start_batch(force: bool = False):
+    """显式开启新一轮检测批次（默认 5 分钟内防重复启动）。"""
+    from app.services.javdb_rate_guard import get_javdb_rate_guard
+
+    started = get_javdb_rate_guard().start_new_batch(force=force)
+    return {"started": started, "guard": online_svc.guard_status_dict()}
+
+
+@router.post("/javdb-guard/reset")
+async def javdb_guard_reset():
+    """手动解除停用/限流冷却（确认账号恢复后使用）。"""
+    from app.services.javdb_rate_guard import reset_javdb_rate_guard
+
+    reset_javdb_rate_guard()
+    return {"ok": True, "guard": online_svc.guard_status_dict()}
+
+
+@router.post("/sync-due-online")
+async def sync_due_online_endpoint(
+    module: str = "jav",
+    min_interval: float = Query(86400, ge=0),
+    force: bool = False,
+    session: AsyncSession = Depends(_subs_session),
+):
+    """按最近检测时间筛选到期演员，每批最多 5 人串行同步 JavDB 在线片单。"""
+    return await online_svc.sync_due_online(
+        session, module, min_interval=min_interval, force=force,
+    )
+
+
 @router.get("")
 async def list_subs(
     user_id: Optional[int] = None,

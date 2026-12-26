@@ -23,6 +23,9 @@ from typing import Optional
 from urllib.parse import urljoin
 
 from app.services.download.download_models import DownloadConfig, DownloadResult
+from app.services.hls_failover import (
+    HlsFailureKind, HlsFailoverPolicy, decide_retry, iter_hls_candidates,
+)
 from app.services.proxy_manager import get_effective_proxy_url
 from app.utils.http_client import AsyncHttpClient
 from app.utils.logger import get_logger
@@ -71,26 +74,58 @@ class M3U8EngineConfig:
     max_download_size_mb: int = 0  # 0 = 不限
 
 
+def _classify_ffmpeg_error(stderr: str, timed_out: bool = False) -> HlsFailureKind:
+    """把 ffmpeg 错误文本映射为 HLS 故障类型，供 failover 策略判定。"""
+    if timed_out:
+        return HlsFailureKind.TIMEOUT
+    low = str(stderr or "").lower()
+    if "tencc3001" in low or "mid-segment" in low:
+        return HlsFailureKind.MID_SEGMENT
+    if "403" in low or "forbidden" in low:
+        return HlsFailureKind.HTTP_403
+    if any(code in low for code in ("500", "502", "503", "504")):
+        return HlsFailureKind.HTTP_5XX
+    if "end of file" in low or "eof" in low:
+        return HlsFailureKind.EOF
+    if "timed out" in low or "timeout" in low:
+        return HlsFailureKind.TIMEOUT
+    return HlsFailureKind.UNKNOWN
+
+
 class M3U8Engine:
     """M3U8/HLS 流下载引擎"""
 
     def __init__(self, config: Optional[M3U8EngineConfig] = None):
         self.config = config or M3U8EngineConfig()
         self.proxy = get_effective_proxy_url() if self.config.use_proxy else None
+        self.failover_policy = HlsFailoverPolicy()
 
     async def parse_playlist(self, url: str) -> Optional[M3U8Playlist]:
-        """解析 m3u8 播放列表"""
-        async with AsyncHttpClient(proxy=self.proxy, timeout=self.config.timeout) as client:
-            resp = await client.get(url)
-            if not resp:
-                logger.error(f"m3u8 请求失败: {url}")
-                return None
-            text = await resp.text("utf-8", errors="replace") if hasattr(resp, "text") else None
-            if not text:
-                text = str(resp)
+        """解析 m3u8 播放列表；15s 超时 + 中段 CDN 故障转移候选。"""
+        candidates = iter_hls_candidates([url])
+        text = None
+        used_url = url
+        timeout = min(self.config.timeout, int(self.failover_policy.segment_timeout))
+        for candidate in candidates:
+            try:
+                async with AsyncHttpClient(proxy=self.proxy, timeout=timeout) as client:
+                    resp = await client.get(candidate)
+                    if not resp:
+                        continue
+                    t = await resp.text("utf-8", errors="replace") if hasattr(resp, "text") else None
+                    if not t:
+                        t = str(resp)
+                    if t and "#EXTM3U" in t:
+                        text, used_url = t, candidate
+                        break
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"m3u8 候选请求失败 {candidate}: {e}")
+        if not text:
+            logger.error(f"m3u8 请求失败: {url}")
+            return None
 
-        playlist = M3U8Playlist(url=url)
-        base_url = url[:url.rfind("/") + 1]
+        playlist = M3U8Playlist(url=used_url)
+        base_url = used_url[:used_url.rfind("/") + 1]
         playlist.base_url = base_url
 
         lines = text.strip().splitlines()
@@ -165,45 +200,68 @@ class M3U8Engine:
         temp_dir = Path(self.config.output_dir) / "ts_parts"
         temp_dir.mkdir(parents=True, exist_ok=True)
 
-        cmd = [
-            self.config.ffmpeg_path,
-            "-i", url,
-            "-c", "copy",
-            "-bsf:a", "aac_adtstoasc",
-            output_file,
-        ]
+        candidates = iter_hls_candidates([playlist.url])
+        policy = self.failover_policy
+        max_attempts = len(candidates) * (policy.max_same_cdn_retries + 1)
+        cdn_index = 0
+        attempt = 0
+        last_error = ""
+        while cdn_index < len(candidates) and attempt < max_attempts:
+            candidate = candidates[cdn_index]
+            cmd = [
+                self.config.ffmpeg_path,
+                "-rw_timeout", str(int(policy.segment_timeout * 1_000_000)),
+                "-i", candidate,
+                "-c", "copy",
+                "-bsf:a", "aac_adtstoasc",
+                output_file,
+            ]
 
-        if self.proxy:
-            proxy_parts = self.proxy.replace("socks5://", "").replace("http://", "").split(":")
-            if len(proxy_parts) >= 2:
+            if self.proxy:
                 cmd[1:1] = [
                     "-http_proxy", self.proxy,
                     "-https_proxy", self.proxy,
                 ]
 
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                process.communicate(), timeout=self.config.timeout * 10
-            )
+            stderr_text = ""
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                stdout, stderr = await asyncio.wait_for(
+                    process.communicate(), timeout=self.config.timeout * 10
+                )
+                stderr_text = stderr.decode("utf-8", errors="replace")
+                if process.returncode == 0:
+                    file_size = os.path.getsize(output_file) if os.path.exists(output_file) else 0
+                    result.success = True
+                    result.file_path = output_file
+                    result.file_size = file_size
+                    logger.info(f"M3U8 下载完成: {output_file} ({file_size} bytes)")
+                    return result
+                kind = _classify_ffmpeg_error(stderr_text)
+            except FileNotFoundError:
+                result.error = "ffmpeg 未安装，请手动合并分片文件"
+                return result
+            except asyncio.TimeoutError:
+                stderr_text = "download timed out"
+                kind = HlsFailureKind.TIMEOUT
 
-            if process.returncode == 0:
-                file_size = os.path.getsize(output_file) if os.path.exists(output_file) else 0
-                result.success = True
-                result.file_path = output_file
-                result.file_size = file_size
-                logger.info(f"M3U8 下载完成: {output_file} ({file_size} bytes)")
-            else:
-                result.error = f"ffmpeg 返回错误: {stderr.decode('utf-8', errors='replace')[:500]}"
-        except FileNotFoundError:
-            result.error = "ffmpeg 未安装，请手动合并分片文件"
-        except asyncio.TimeoutError:
-            result.error = f"M3U8 下载超时"
+            decision = decide_retry(
+                kind, attempt=attempt, cdn_index=cdn_index,
+                cdn_count=len(candidates), headers={}, policy=policy,
+            )
+            last_error = f"{kind.value}: {stderr_text[:300]} | {decision.reason}"
+            logger.warning(f"M3U8 下载失败尝试 #{attempt + 1} ({candidate}): {last_error}")
+            attempt += 1
+            if decision.action == "fail":
+                break
+            if decision.action == "next_cdn":
+                cdn_index = decision.cdn_index
 
+        result.error = f"M3U8 下载失败: {last_error or '所有候选耗尽'}"
         return result
 
     async def get_info(self, url: str) -> Optional[dict]:

@@ -21,6 +21,7 @@ from app.crawlers.base import (
     is_ui_placeholder_title,
 )
 from app.crawlers.provider import register_crawler
+from app.scraper.listing_guard import is_non_movie_card
 from app.utils.http_client import AsyncHttpClient
 
 logger = logging.getLogger(__name__)
@@ -174,6 +175,11 @@ class JavmenuCrawler(BaseCrawler):
         self, code: str, client: AsyncHttpClient, ctx=None
     ) -> Optional[ScrapeResult]:
         code_upper = code.strip().upper()
+        # 2026-12-26（JOOXCR-768/770）：JAVC- 等非影片卡片没有产品码，
+        # 不是源故障，不能 mark_error，也不该发详情请求。
+        if is_non_movie_card(code_upper):
+            logger.debug(f"JavMenu {code_upper}: 非影片卡片代号，跳过")
+            return None
         detail_url = f"https://javmenu.com/zh/{code_upper}"
 
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
@@ -348,7 +354,7 @@ class JavmenuCrawler(BaseCrawler):
                     if not match:
                         continue
                     code = match.group(1).strip().upper()
-                    if not re.match(r"^[A-Z]+\d+", code):
+                    if is_non_movie_card(code) or not re.match(r"^[A-Z]+\d+", code):
                         continue
                     if code in seen:
                         continue

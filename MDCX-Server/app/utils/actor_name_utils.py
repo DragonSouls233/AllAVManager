@@ -197,3 +197,68 @@ def cross_language_merge_reason(name_a: str, name_b: str) -> str | None:
     if len(na) > 4 or len(nb) > 4:
         return None
     return f"跨语言不同名（假名/汉字短名）：{a} vs {b}"
+
+
+DEFAULT_SIMILARITY_LEDGER_LIMIT = 4096
+
+
+def levenshtein_distance(
+    left: str,
+    right: str,
+    *,
+    ledger: dict | None = None,
+    max_ledger: int = DEFAULT_SIMILARITY_LEDGER_LIMIT,
+) -> int:
+    """归一化后的编辑距离；同一对名称在一次运行中只算一次（2026-12-26，F1）。
+
+    参考 `ref191-jvmeta` 1.9.4（JOOXCR-771）：候选对通过有界账本复用首轮评分，
+    后续轮次不重复计算；多字节名称按 Unicode 码点计算，不做 UTF-8 字节切分。
+    """
+    a, b = normalize_actor_name(left or ""), normalize_actor_name(right or "")
+    key = (a, b) if a <= b else (b, a)
+    if ledger is not None and key in ledger:
+        return ledger[key]
+    if a == b:
+        if ledger is not None and len(ledger) < max_ledger:
+            ledger[key] = 0
+        return 0
+    if not a:
+        distance = len(b)
+    elif not b:
+        distance = len(a)
+    else:
+        distance = None
+
+    # 滚动数组 DP：空间 O(min(len(a), len(b)))
+    if distance is None:
+        if len(a) < len(b):
+            a, b = b, a
+        previous = list(range(len(b) + 1))
+        for i, ca in enumerate(a, 1):
+            current = [i] + [0] * len(b)
+            for j, cb in enumerate(b, 1):
+                cost = 0 if ca == cb else 1
+                current[j] = min(
+                    previous[j] + 1,      # 删除
+                    current[j - 1] + 1,   # 插入
+                    previous[j - 1] + cost,  # 替换
+                )
+            previous = current
+        distance = previous[len(b)]
+    if ledger is not None and len(ledger) < max_ledger:
+        ledger[key] = distance
+    return distance
+
+
+def actor_similarity_score(
+    left: str,
+    right: str,
+    *,
+    ledger: dict | None = None,
+) -> float:
+    """演员名相似度 [0, 1] = 1 - 编辑距离 / 较长名长度。"""
+    a, b = normalize_actor_name(left or ""), normalize_actor_name(right or "")
+    if not a or not b:
+        return 0.0
+    distance = levenshtein_distance(a, b, ledger=ledger)
+    return round(1.0 - distance / max(len(a), len(b)), 4)

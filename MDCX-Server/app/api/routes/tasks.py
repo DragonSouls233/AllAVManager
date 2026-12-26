@@ -13,7 +13,7 @@ API 端点：
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -297,3 +297,40 @@ async def delete_scheduled_job(
         raise HTTPException(status_code=404, detail="定时任务不存在")
 
     return {"status": "ok"}
+
+
+@router.post("/scheduled/sync")
+async def sync_scheduled_jobs(jobs: Optional[list[dict]] = Body(default=None)):
+    """热更新定时任务配置（不重启调度器）。
+
+    不传 jobs 时从 ``{DATA_DIR}/scheduler_jobs.json`` 读取声明式列表；
+    传 jobs 时直接使用请求体，并可选写回配置文件（``persist=True``）。
+    """
+    import json
+    from app.config.manager import DATA_DIR
+    from app.tasks.scheduled import get_scheduled_task_manager
+
+    path = DATA_DIR / "scheduler_jobs.json"
+    if jobs is None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            jobs = payload.get("jobs", []) if isinstance(payload, dict) else payload
+        except (OSError, ValueError):
+            jobs = []
+    if not isinstance(jobs, list):
+        raise HTTPException(status_code=400, detail="jobs 必须是数组")
+
+    manager = get_scheduled_task_manager()
+    result = manager.sync_from_config(jobs)
+    return {"status": "ok", **result}
+
+
+@router.post("/scheduled/{job_id}/cancel")
+async def cancel_scheduled_job(job_id: str):
+    """协作取消运行中的定时任务（在安全点退出，不强制杀线程）。"""
+    from app.tasks.scheduled import get_scheduled_task_manager
+
+    ok = get_scheduled_task_manager().request_cancel(job_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="定时任务不存在")
+    return {"status": "ok", "job_id": job_id, "message": "已发送协作取消信号"}

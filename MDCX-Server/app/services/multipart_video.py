@@ -24,15 +24,38 @@ from typing import Iterable, Optional
 
 logger = logging.getLogger(__name__)
 
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".m2ts", ".webm"}
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".m2ts", ".webm",
+    # 2026-12-26（F2，参考 openaver 0.20.10）：默认多认 8 种容器/索引格式
+    ".strm", ".iso", ".mpg", ".mpeg", ".asf", ".divx", ".rm", ".rmvb",
+}
 
-# 数字段：-CD1 / .part02 / _disc1 / -1 / .2
+# 显式强段号：-CD1 / .part02 / _disc1 / partA
+_STRONG_DIGIT_RE = re.compile(
+    r"[-_. ](?:cd|dvd|part|pt|disc|disk)[-_. ]?(0?[1-9])(?!\d)\s*$",
+    re.IGNORECASE,
+)
+_STRONG_LETTER_RE = re.compile(
+    r"[-_. ]part[-_. ]?([A-I])(?![A-Za-z0-9])\s*$",
+    re.IGNORECASE,
+)
+# 弱段号：-1 / .2 / -A（不含显式 cd/part 关键字）
+_WEAK_DIGIT_RE = re.compile(r"[-_. ](0?[1-9])(?!\d)\s*$")
+_WEAK_LETTER_RE = re.compile(r"[-_. ]([A-I])(?![A-Za-z0-9])\s*$")
+
+# 画质 / 版本标签：含这些标签的 stem 不把尾部 `-1`/`-A` 当段号，
+# 避免 `SSIS-698-4K-1` 这类「番号后接画质与版本」被误识别成分段（F2）。
+_VERSION_TAG_RE = re.compile(
+    r"(?:^|[-_. ])(?:4K|8K|2160P|1080P|720P|480P|HDR10?|FHD|UHD|LTX|UNCEN|UNCENSORED|"
+    r"CENSORED|VR|中字|字幕|无码|有码|字幕组)(?:$|[-_. ])",
+    re.IGNORECASE,
+)
+# 弱段号总标记集合（供 strip_part_token 使用）
 _PART_DIGIT_RE = re.compile(
     r"(?:[-_. ](?:cd|dvd|part|pt|disc|disk)[-_. ]?|[-_. ])"
     r"(0?[1-9])(?!\d)\s*$",
     re.IGNORECASE,
 )
-# 字母段：partA / -B（只取 A-I，避免把番号尾部字母当段号）
 _PART_LETTER_RE = re.compile(
     r"(?:[-_. ](?:part[-_. ]?)?|[-_. ])([A-I])(?![A-Za-z0-9])\s*$",
     re.IGNORECASE,
@@ -40,16 +63,20 @@ _PART_LETTER_RE = re.compile(
 
 
 def part_info(path: str | Path) -> tuple[Optional[str], int]:
-    """返回 (段标记原文, 段号)；无标记时返回 (None, 1)。"""
+    """返回 (段标记原文, 段号)；无标记或疑似版本后缀时返回 (None, 1)。"""
     stem = Path(path).stem
-    match = _PART_DIGIT_RE.search(stem)
-    if match:
-        token = match.group(0).strip(" -_.")
-        return token, int(match.group(1))
-    match = _PART_LETTER_RE.search(stem)
-    if match:
-        token = match.group(0).strip(" -_.")
-        return token, ord(match.group(1).upper()) - 64
+    if match := _STRONG_DIGIT_RE.search(stem):
+        return match.group(0).strip(" -_."), int(match.group(1))
+    if match := _STRONG_LETTER_RE.search(stem):
+        return match.group(0).strip(" -_."), ord(match.group(1).upper()) - 64
+
+    # 弱段号：去掉尾部候选后再检查是否含画质/版本标签
+    for weak, conv in ((_WEAK_DIGIT_RE, lambda s: int(s)), (_WEAK_LETTER_RE, lambda s: ord(s.upper()) - 64)):
+        if match := weak.search(stem):
+            head = stem[:match.start()]
+            if _VERSION_TAG_RE.search(head):
+                return None, 1
+            return match.group(0).strip(" -_."), conv(match.group(1))
     return None, 1
 
 

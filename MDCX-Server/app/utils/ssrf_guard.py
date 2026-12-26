@@ -24,7 +24,7 @@ import os
 import re
 import socket
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -92,9 +92,18 @@ def validate_url(url: str, *, allow_trusted: Optional[str] = None, resolve_dns: 
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
         raise SSRFError(f"不支持的协议: {scheme or '(空)'}")
-    host = (parsed.hostname or "").lower()
+    host = unquote(parsed.hostname or "").lower()
     if not host:
         raise SSRFError("URL 缺少主机名")
+    # Scoped IPv6 请求地址（如 http://[fe80::1%25eth0]/）：先规范化 zone id，
+    # 再按真实 IP 校验（参考 ref73-stash #7420 Scoped IPv6 Request Addresses）。
+    if "%" in host:
+        addr, zone = host.split("%", 1)
+        if not re.fullmatch(r"[a-z0-9_.-]{1,16}", zone):
+            raise SSRFError(f"非法的 IPv6 zone id: {zone!r}")
+        host = addr
+        if not host:
+            raise SSRFError("URL 缺少 IPv6 地址")
     if host in _BLOCKED_HOSTS:
         raise SSRFError(f"拒绝访问云元数据主机: {host}")
     # 显式本地主机名（即便 resolve_dns=False 也拦截，避免绕过）

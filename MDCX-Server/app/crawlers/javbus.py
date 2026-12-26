@@ -18,6 +18,7 @@ from app.crawlers.base import (
     ScrapeResult,
 )
 from app.crawlers.provider import register_crawler
+from app.scraper.listing_guard import clean_card_title, code_from_card
 from app.utils.http_client import AsyncHttpClient
 
 logger = logging.getLogger(__name__)
@@ -364,9 +365,22 @@ class JavBusCrawler(BaseCrawler):
             return None
     
     def _get_title(self, html: etree._Element) -> str:
-        """获取标题"""
+        """获取标题（2026-12-26：空/仅日期标题直接视为无标题，不拼 `/ 2026-09-09`）"""
         result = html.xpath("//h3/text()")
-        return result[0].strip() if result else ""
+        return clean_card_title(result[0]) if result else ""
+
+    @staticmethod
+    def code_from_listing_card(card: etree._Element) -> str:
+        """从列表卡片读取番号：优先卡片印刷番号（J-99007），而非 URL slug。
+
+        参考 CrawlerX JOOXCR-768：slug 可能带发行日期后缀（J-99007_2026-09-09），
+        直接取 URL 尾段会造出错误番号。
+        """
+        return code_from_card(
+            card,
+            printed_xpath=".//*[contains(@class, 'title') or contains(@class, 'movie')]//text()",
+            url_xpath=".//a[contains(@href, '/')]/@href",
+        )
     
     def _get_cover(self, html: etree._Element) -> Optional[str]:
         """获取封面URL"""

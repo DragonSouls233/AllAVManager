@@ -23,6 +23,8 @@ LIVE 48.3% / HTTP404 46.7% / "Video Disabled" 5.0%）。死片会被爬虫正确
 
 from __future__ import annotations
 
+from typing import Optional
+
 
 class ResourceUnavailable(Exception):
     """源站**确认**该资源不存在 / 已下架 / 已删除，再重试也是同样结果。
@@ -41,3 +43,36 @@ class ResourceUnavailable(Exception):
     def __init__(self, message: str = "", *, kind: str = "unavailable") -> None:
         super().__init__(message or "资源不可用")
         self.kind = kind
+
+
+class SourcesUnavailableError(ResourceUnavailable):
+    """HLS / MP4 等所有候选播放源都已耗尽，再换源也无意义（2026-12-26，F1）。
+
+    参考 `ref33-unofficial-api-pornhub` v6.1.0 区分 `SourcesUnavailable` 与
+    `DownloadFailed`：前者属「源耗尽」，不触发熔断、不重复重试同一资源；
+    后者属「传输/准备失败」，应保留 watch URL 与原始 cause 供排查。
+    """
+
+    kind: str = "sources_unavailable"
+
+    def __init__(self, message: str = "所有候选播放源均不可用") -> None:
+        super().__init__(message, kind=self.kind)
+
+
+class MediaDownloadFailed(Exception):
+    """下载准备或传输阶段失败（带 watch URL 与原始异常原因）。
+
+    与 :class:`SourcesUnavailableError` 区分：本异常意味着某个具体请求失败，
+    不等于资源不存在；调用方可按原始 cause 决定是否重试。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        watch_url: str = "",
+        cause: Optional[BaseException] = None,
+    ) -> None:
+        super().__init__(message)
+        self.watch_url = watch_url
+        self.cause = cause

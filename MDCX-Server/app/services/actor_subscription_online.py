@@ -136,6 +136,47 @@ async def _touch(job: dict, **kw):
 
 
 # ============================================================================
+# JavDB 检测限流 / 停用保护接线（2026-12-26，F0-2）
+# ============================================================================
+
+async def _acquire_javdb_slot(progress: Optional[dict], label: str) -> bool:
+    """为一次 JavDB 请求申请名额；命中停用/限流/批次上限时写进度并拒绝。"""
+    from app.services.javdb_rate_guard import GuardDecision, get_javdb_rate_guard
+
+    guard = get_javdb_rate_guard()
+    decision = await guard.acquire()
+    if decision is GuardDecision.ALLOW:
+        return True
+    st = guard.status()
+    if decision is GuardDecision.PAUSED:
+        msg = (
+            f"JavDB 检测已暂停（{guard.pause_reason or '账号停用/限流'}），"
+            f"预计恢复时间戳 {guard.resume_at:.0f}"
+        )
+    elif decision is GuardDecision.TOO_SOON:
+        msg = f"距上次批次启动不足 {guard.min_batch_interval:.0f}s，请稍后再试"
+    else:
+        msg = f"本批次已达 {guard.batch_size} 人上限，请稍后启动新批次"
+    logger.warning(f"[sub_online] {label} 被 JavDB 护栏拦截: {decision.value} | {msg}")
+    await _touch(progress, status="done", stage="rate_guard", message=msg)
+    return False
+
+
+async def _wait_javdb_between() -> None:
+    """相邻两次 JavDB 请求之间的 10s 串行间隔。"""
+    from app.services.javdb_rate_guard import get_javdb_rate_guard
+
+    await get_javdb_rate_guard().wait_between()
+
+
+def _note_javdb_error(exc: BaseException) -> str:
+    """把异常文本交给护栏识别账号停用/429 限流，命中则进入冷却。"""
+    from app.services.javdb_rate_guard import get_javdb_rate_guard
+
+    return get_javdb_rate_guard().note_response(body=f"{type(exc).__name__}: {exc}")
+
+
+# ============================================================================
 # 内部：解析演员的 JavDB id
 # ============================================================================
 
@@ -187,6 +228,8 @@ async def sync_online(
     module: str = "jav",
     user_id: Optional[int] = None,
     progress: Optional[dict] = None,
+    *,
+    guard_acquire: bool = True,
 ) -> dict:
     """抓取该演员的 JavDB 在线片单并 upsert 到 actor_subscription_onlines。
 
@@ -223,12 +266,22 @@ async def sync_online(
         inserted = updated = 0
         pages = 0
         total = 0
+        first_request = True
         for page in range(1, _FILMO_MAX_PAGES + 1):
             if progress and progress.get("cancelled"):
                 break
-            data = await _fetch_with_retry(
-                lambda: client.fetch_actor_movies(jid, zone=zone, page=page, limit=_FILMO_PAGE)
-            )
+            if not first_request:
+                await _wait_javdb_between()
+            if guard_acquire and not await _acquire_javdb_slot(progress, f"sync_online page {page}"):
+                break
+            first_request = False
+            try:
+                data = await _fetch_with_retry(
+                    lambda: client.fetch_actor_movies(jid, zone=zone, page=page, limit=_FILMO_PAGE)
+                )
+            except Exception as exc:  # noqa: BLE001
+                _note_javdb_error(exc)
+                raise
             movies = (data.get("movies") or []) if isinstance(data, dict) else []
             if not movies:
                 break
@@ -273,6 +326,7 @@ async def sync_online(
         return {"unsupported": False, "total": total, "inserted": inserted,
                 "updated": updated, "pages": pages, "javdb_actor_id": jid}
     except Exception as e:  # noqa: BLE001
+        _note_javdb_error(e)
         logger.exception(f"[sub_online] 同步片单异常 actor={actor_id}")
         await _touch(progress, status="error", stage="error", error=str(e))
         return {"error": str(e), "total": 0, "inserted": 0, "updated": 0, "pages": 0}
@@ -323,20 +377,26 @@ async def refresh_chinese(
     client = await create_app_client_from_config()
     try:
         checked = chinese_found = 0
+        first_request = True
         for r in rows:
             if progress and progress.get("cancelled"):
                 break
-            checked += 1
             has_cn = r.is_chinese_code  # 番号本身已是中文版
             best = None
+            mags: list = []
             if r.javdb_movie_id:
+                if not first_request:
+                    await _wait_javdb_between()
+                if not await _acquire_javdb_slot(progress, f"refresh_chinese {r.code}"):
+                    break
+                first_request = False
                 try:
                     mags = await _fetch_with_retry(
                         lambda: client.get_magnets(r.javdb_movie_id, limit=12)
                     ) or []
                 except Exception as e:  # noqa: BLE001
+                    _note_javdb_error(e)
                     logger.warning(f"[sub_online] 抓磁力失败 {r.code}: {e}")
-                    mags = []
                 for mg in mags:
                     name_cn = _is_chinese_suffix(mg.name)
                     if name_cn or mg.cnsub:
@@ -344,6 +404,7 @@ async def refresh_chinese(
                         # 选最佳中文磁力：cnsub/名含-C 且体积最大
                         if best is None or (mg.size or 0) > (best.get("size") or 0):
                             best = {"name": mg.name, "magnet": mg.magnet_uri, "size": mg.size}
+            checked += 1
             r.has_chinese_online = bool(has_cn)
             r.magnet_count = len(mags) if r.javdb_movie_id else 0
             r.best_chinese_magnet = best["magnet"] if best else None
@@ -363,6 +424,7 @@ async def refresh_chinese(
         return {"checked": checked, "chinese_found": chinese_found, "remaining": 0,
                 "unsupported": False}
     except Exception as e:  # noqa: BLE001
+        _note_javdb_error(e)
         logger.exception(f"[sub_online] 中文检测异常 actor={actor_id}")
         await _touch(progress, status="error", stage="error", error=str(e))
         return {"error": str(e), "checked": 0, "chinese_found": 0, "remaining": 0}
@@ -507,11 +569,17 @@ async def download_missing_chinese(
     from app.services.javdb_app_client import create_app_client_from_config
     client = await create_app_client_from_config()
     try:
+        first_request = True
         for r in candidates:
             if progress and progress.get("cancelled"):
                 break
             magnet = r.best_chinese_magnet
             if not magnet and r.javdb_movie_id:
+                if not first_request:
+                    await _wait_javdb_between()
+                if not await _acquire_javdb_slot(progress, f"download_missing {r.code}"):
+                    break
+                first_request = False
                 try:
                     mags = await _fetch_with_retry(
                         lambda: client.get_magnets(r.javdb_movie_id, limit=12)
@@ -522,6 +590,7 @@ async def download_missing_chinese(
                             r.best_chinese_magnet = magnet
                             break
                 except Exception as e:  # noqa: BLE001
+                    _note_javdb_error(e)
                     logger.warning(f"[sub_online] 下载前抓磁力失败 {r.code}: {e}")
             if not magnet:
                 skipped += 1
@@ -543,6 +612,7 @@ async def download_missing_chinese(
                      message=f"投递完成：成功 {sent} / 失败 {failed} / 跳过 {skipped}")
         return {"sent": sent, "failed": failed, "skipped": skipped, "details": details}
     except Exception as e:  # noqa: BLE001
+        _note_javdb_error(e)
         logger.exception(f"[sub_online] 批量下载异常 actor={actor_id}")
         await _touch(progress, status="error", stage="error", error=str(e))
         return {"sent": sent, "failed": failed, "skipped": skipped,
@@ -588,8 +658,98 @@ async def download_missing_job(actor_id: int, session: AsyncSession, module: str
     return job["id"]
 
 
+# ============================================================================
+# 批量到期检测（JHS 7.0.4：按最近检测时间筛选、每批 5 人串行、5 分钟防重）
+# ============================================================================
+
+def guard_status_dict() -> dict:
+    """导出 JavDB 护栏状态供 API / 前端展示。"""
+    from app.services.javdb_rate_guard import get_javdb_rate_guard
+
+    guard = get_javdb_rate_guard()
+    st = guard.status()
+    return {
+        "decision": st.decision.value,
+        "batch_index": st.batch_index,
+        "batch_size": st.batch_size,
+        "is_paused": st.is_paused,
+        "pause_reason": guard.pause_reason,
+        "paused_until": st.paused_until,
+        "resume_at": guard.resume_at,
+        "next_batch_at": st.next_batch_at,
+        "pause_seconds": guard.pause_seconds,
+        "min_batch_interval": guard.min_batch_interval,
+    }
+
+
+async def sync_due_online(
+    session: AsyncSession,
+    module: str = "jav",
+    *,
+    min_interval: float = 86400.0,
+    force: bool = False,
+    actors: Optional[list] = None,
+) -> dict:
+    """按最近检测时间筛选到期订阅演员，每批最多 5 人串行同步（受护栏约束）。"""
+    from app.services.javdb_rate_guard import (
+        GuardDecision, get_javdb_rate_guard, select_due_actors,
+    )
+
+    if module not in _ZONE_MAP:
+        return {"started": False, "reason": "unsupported", "synced": [], "skipped": []}
+
+    guard = get_javdb_rate_guard()
+    before = guard.status()
+    if not guard.start_new_batch(force=force):
+        # 5 分钟内重复启动与停用冷却都要给出明确原因，而非笼统的 batch_full
+        reason = "too_soon" if not before.is_paused else "paused"
+        return {
+            "started": False,
+            "reason": reason,
+            "synced": [],
+            "skipped": [],
+            "guard": guard_status_dict(),
+        }
+
+    if actors is None:
+        ActorSubscription = get_module_model(module, "actor_subscription")
+        subs = (await session.execute(select(ActorSubscription))).scalars().all()
+    else:
+        subs = list(actors)
+    now_ts = time.time()
+    last_checked = {
+        str(s.actor_id): (s.last_checked_at.timestamp() if s.last_checked_at else 0.0)
+        for s in subs
+    }
+    due = select_due_actors(
+        subs, last_checked=last_checked, now=now_ts,
+        min_interval=min_interval, limit=guard.batch_size, id_attr="actor_id",
+    )
+
+    synced: list[dict] = []
+    skipped: list[dict] = []
+    for idx, sub in enumerate(due):
+        if idx > 0:
+            await guard.wait_between()
+        decision = await guard.acquire()
+        if decision is not GuardDecision.ALLOW:
+            skipped.append({"actor_id": sub.actor_id, "reason": decision.value})
+            break
+        res = await sync_online(
+            sub.actor_id, session, module, user_id=sub.user_id, guard_acquire=False,
+        )
+        if res.get("error"):
+            skipped.append({"actor_id": sub.actor_id, "reason": res["error"]})
+        else:
+            sub.last_checked_at = datetime.utcnow()
+            synced.append({"actor_id": sub.actor_id, "total": res.get("total", 0)})
+    await session.commit()
+    return {"started": True, "synced": synced, "skipped": skipped, "guard": guard_status_dict()}
+
+
 __all__ = [
     "sync_online", "refresh_chinese", "get_comparison", "download_missing_chinese",
     "sync_online_job", "refresh_chinese_job", "download_missing_job",
+    "sync_due_online", "guard_status_dict",
     "get_job", "cancel_job", "_is_chinese_suffix",
 ]

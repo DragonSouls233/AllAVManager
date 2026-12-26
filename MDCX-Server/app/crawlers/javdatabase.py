@@ -218,6 +218,38 @@ class JavDatabaseCrawler(BaseCrawler):
             return result[0].strip()
         return None
 
+    async def list_movies(self, page: int = 1, ctx=None) -> dict:
+        """读取 JAVDatabase 电影列表 `/movies/` 与 `/movies/page/N/`（2026-12-26，F1）。
+
+        参考 CrawlerX JOOXCR-761：与演员作品页共用卡片字段口径，跳过赞助卡，
+        返回 ``{"items": [...], "pagination": {...}}``。页面正常但空列表不算失败。
+        """
+        await self._rate_limit()
+        page = max(1, int(page))
+        url = f"{self.base_url}/movies/" if page == 1 else f"{self.base_url}/movies/page/{page}/"
+        headers = {"Accept-Language": "en-US,en;q=0.9"}
+        if ctx and ctx.http_client is not None:
+            client = ctx.http_client
+            own = False
+        else:
+            client = AsyncHttpClient()
+            own = True
+        try:
+            html_text = await client.get_text(url, headers=headers)
+            data = parse_movie_listing(html_text, base_url=self.base_url)
+            self.mark_success()
+            return data
+        except Exception as e:  # noqa: BLE001
+            # 空列表 / 解析失败不 mark_error，避免污染熔断器
+            logger.debug(f"JavDatabase 列表页 {page} 读取失败: {e}")
+            return {"items": [], "pagination": {"current": page, "last": None, "next": None}}
+        finally:
+            if own:
+                try:
+                    await client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
     async def search(self, keyword: str) -> list[ScrapeResult]:
         """搜索番号"""
         await self._rate_limit()
@@ -251,3 +283,95 @@ class JavDatabaseCrawler(BaseCrawler):
                 logger.debug(f"JavDatabase 搜索 {keyword} 失败: {e}")
 
         return results
+
+
+def parse_movie_listing(html_text: str, *, base_url: str = "https://javdatabase.com") -> dict:
+    """解析 JAVDatabase `/movies/`、`/movies/page/N/` 列表页（纯函数）。
+
+    返回：
+        ``{"items": [{"code", "url", "external_id", "title", "release_date",
+        "cover_url", "studio"}], "pagination": {"current", "last", "next"}}``
+    """
+    html = etree.fromstring(
+        html_text.encode() if isinstance(html_text, str) else html_text,
+        etree.HTMLParser(),
+    ) if html_text else None
+    if html is None:
+        return {"items": [], "pagination": {"current": 1, "last": None, "next": None}}
+
+    items: list[dict] = []
+    seen: set[str] = set()
+
+    for link in html.xpath('//a[contains(@href, "/movies/")]'):
+        href = link.get("href") or ""
+        # 排除分页链接 /movies/page/N 与纯筛选链接
+        if "/movies/page/" in href or href.rstrip("/").endswith("/movies"):
+            continue
+        parent = link.getparent()
+        # 跳过赞助卡
+        blob = " ".join(str(x) for x in parent.xpath(".//text()")) if parent is not None else ""
+        parent_cls = str(parent.get("class", "")) if parent is not None else ""
+        if re.search(r"sponsor|advert|\bad\b|promoted", f"{blob[:120]} {parent_cls}", re.I):
+            continue
+
+        code = href.rstrip("/").rsplit("/", 1)[-1].strip().upper()
+        if not code or code in seen or not re.match(r"^[A-Z]{1,8}[-_]?\d{2,5}", code):
+            continue
+        seen.add(code)
+
+        title = " ".join(link.xpath(".//text()")).strip()
+        if not title and parent is not None:
+            title = " ".join(
+                parent.xpath('.//*[contains(@class,"title") or self::h2 or self::h3]/text()')
+            ).strip()
+        if not title or title.upper() == code:
+            continue  # 跳过只有番号的空卡（参考 JOOXCR-768 精神）
+
+        container = parent if parent is not None else link
+        cover_vals = container.xpath('.//img/@data-src | .//img/@src')
+        cover = urljoin(base_url, str(cover_vals[0])) if cover_vals else None
+        date_vals = container.xpath('.//time/@datetime | .//*[@data-release-date]/@data-release-date')
+        release_date = str(date_vals[0])[:10] if date_vals else None
+        studio_vals = container.xpath('.//a[contains(@href,"/studio/") or contains(@href,"/maker/")]/text()')
+        studio = str(studio_vals[0]).strip() if studio_vals else None
+        external_id = (
+            container.get("data-external-id")
+            or container.get("data-id")
+            or link.get("data-external-id")
+        )
+
+        items.append({
+            "code": code.replace("_", "-"),
+            "url": urljoin(base_url, href),
+            "external_id": external_id,
+            "title": title,
+            "release_date": release_date,
+            "cover_url": cover,
+            "studio": studio,
+        })
+
+    # 分页解析
+    page_numbers: list[int] = []
+    next_url: Optional[str] = None
+    for a in html.xpath('//a[contains(@href, "/movies/page/")]'):
+        href = a.get("href") or ""
+        m = re.search(r"/movies/page/(\d+)", href)
+        if not m:
+            continue
+        page_numbers.append(int(m.group(1)))
+        rel = " ".join(a.xpath("./@rel")).lower()
+        text = " ".join(a.xpath(".//text()")).lower()
+        if "next" in rel or "next" in text or ">" in text:
+            next_url = urljoin(base_url, href)
+
+    canonical = html.xpath("//link[@rel='canonical']/@href")
+    current_match = re.search(r"/movies/page/(\d+)", str(canonical[0])) if canonical else None
+    current = int(current_match.group(1)) if current_match else 1
+    return {
+        "items": items,
+        "pagination": {
+            "current": current,
+            "last": max(page_numbers) if page_numbers else (current if items else None),
+            "next": next_url,
+        },
+    }
