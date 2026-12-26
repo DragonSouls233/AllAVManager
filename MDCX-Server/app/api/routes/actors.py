@@ -290,7 +290,7 @@ async def list_actors(
     max_age: Optional[int] = Query(None, description="最大年龄"),
     min_height: Optional[int] = Query(None, description="最小身高"),
     max_height: Optional[int] = Query(None, description="最大身高"),
-    height_band: Optional[str] = Query(None, description="身高分档: 140_155/156_159/160_165/166_169/170_175/176_180/unknown"),
+    height_band: Optional[str] = Query(None, description="身高分档: 140_149/150_155/156_159/160_165/166_169/170_175/176_190/unknown"),
     birthplace: Optional[str] = Query(None, description="出生地"),
     has_avatar: Optional[bool] = Query(None, description="是否有头像"),
     module: str = Query("jav", description="模块名：jav/fc2/uncensored/chinese/western/pornhub"),
@@ -338,9 +338,9 @@ async def list_actors(
         if height_band:
             from sqlalchemy import Integer
             _BANDS = {
-                "140_155": (140, 155), "156_159": (156, 159),
+                "140_149": (140, 149), "150_155": (150, 155), "156_159": (156, 159),
                 "160_165": (160, 165), "166_169": (166, 169),
-                "170_175": (170, 175), "176_180": (176, 180),
+                "170_175": (170, 175), "176_190": (176, 190),
             }
             if height_band == "unknown":
                 query = query.where(

@@ -343,7 +343,7 @@ async def list_actors(
     search: Optional[str] = Query(None, description="按名字/日文名/别名搜索"),
     movie_count_filter: Optional[str] = Query(None, description="作品数过滤: all/multi/single"),
     min_movies: int = Query(2, ge=1, le=20, description="多作品阈值(部): multi>=此值归多作品, single<此值归素人"),
-    height_band: Optional[str] = Query(None, description="身高分档: 140_155/156_159/160_165/166_169/170_175/176_180/unknown"),
+    height_band: Optional[str] = Query(None, description="身高分档: 140_149/150_155/156_159/160_165/166_169/170_175/176_190/unknown"),
     ltx_only: bool = Query(False, description="仅显示有 LTX(is_hd_uncensored) 影片的演员"),
     page: int = Query(1, ge=1),
     page_size: int = Query(60, ge=1, le=240),
@@ -400,10 +400,11 @@ async def list_actors(
 
         # 身高分档过滤（2026-12-04）：身高存字符串（如 '159'），在 Python 侧转 int 比较。
         # unknown = 身高为空/0/非数字；其余档位为闭区间。与作品数过滤叠加生效。
+        # 2026-12-26：按需求重新划分档位：140-149 / 150-155 / 156-159 / 160-165 / 166-169 / 170-175 / 176-190
         _HEIGHT_BANDS = {
-            "140_155": (140, 155), "156_159": (156, 159),
+            "140_149": (140, 149), "150_155": (150, 155), "156_159": (156, 159),
             "160_165": (160, 165), "166_169": (166, 169),
-            "170_175": (170, 175), "176_180": (176, 180),
+            "170_175": (170, 175), "176_190": (176, 190),
         }
         if height_band:
             def _band_h(actor):

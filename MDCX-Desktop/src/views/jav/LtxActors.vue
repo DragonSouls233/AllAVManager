@@ -55,12 +55,13 @@
           style="width: 140px"
           @change="onFilterChange"
         >
-          <el-option label="140-155cm" value="140_155" />
+          <el-option label="140-149cm" value="140_149" />
+          <el-option label="150-155cm" value="150_155" />
           <el-option label="156-159cm" value="156_159" />
           <el-option label="160-165cm" value="160_165" />
           <el-option label="166-169cm" value="166_169" />
           <el-option label="170-175cm" value="170_175" />
-          <el-option label="176-180cm" value="176_180" />
+          <el-option label="176-190cm" value="176_190" />
           <el-option label="未知身高" value="unknown" />
         </el-select>
       </div>
