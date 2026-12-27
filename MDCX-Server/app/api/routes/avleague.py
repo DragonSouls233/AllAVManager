@@ -2,11 +2,14 @@
 AVリーグ（AV联盟）数据接口
 
 提供：
-- GET /api/v1/avleague/leaderboard - 实时榜单（新人 / 全女优，多周期）
-- GET /api/v1/avleague/actor-works - 演员作品列表 + 本地库比对（新作发现）
+- GET  /api/v1/avleague/leaderboard - 实时榜单（新人 / 全女优，多周期）
+- GET  /api/v1/avleague/actor-works - 演员作品列表 + 本地库比对（新作发现）
+- GET  /api/v1/avleague/actress-index/status  - 女优索引（姓名->id）状态
+- POST /api/v1/avleague/actress-index/refresh - 重建女优索引（search.php 403 时的替代通道）
 """
 from fastapi import APIRouter, Query
 
+from app.services import avleague_index
 from app.services.avleague_service import fetch_leaderboard, get_actor_new_works
 
 router = APIRouter()
@@ -31,3 +34,17 @@ async def avleague_actor_works(
 ):
     """搜索 AV联盟 演员，拉取近期作品并提取番号，与本地库比对标记是否已收录"""
     return await get_actor_new_works(name=name, limit=limit, module=module)
+
+
+@router.get("/actress-index/status", summary="AV联盟女优索引状态")
+async def avleague_actress_index_status():
+    """返回本地女优索引（姓名 -> actress_id）的条目数、更新时间与是否过期"""
+    return avleague_index.status()
+
+
+@router.post("/actress-index/refresh", summary="重建 AV联盟女优索引")
+async def avleague_actress_index_refresh(
+    force: bool = Query(True, description="True=强制重建；False=仅过期时重建"),
+):
+    """抓取女优列表页（1..84 页）重建 姓名 -> actress_id 索引"""
+    return await avleague_index.refresh_index(force=force)

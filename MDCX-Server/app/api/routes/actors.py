@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+#: overwrite=True 时允许被新抓取值覆盖的「核心资料字段」。
+#: 只包含可由刮削源客观核对的度量/出身类字段；姓名、别名、简介、头像等不覆盖。
+OVERWRITE_PROFILE_FIELDS = (
+    "height", "bust", "waist", "hip", "cup", "birthplace", "debut_year", "birth_date",
+)
+
 
 # ===== 模块数据库辅助 =====
 
@@ -264,6 +270,10 @@ class BatchActorProfileScrapeRequest(BaseModel):
     # 场景：新增了数据源（如维基 infobox 身高）后，冷却期内的演员其实还能补到，
     #       但台账会把它们跳过；这里给一个显式重跑开关。
     ignore_cooldown: bool = Query(False, description="True=忽略冷却期，重抓已抓过的人")
+    # 2026-12-27：AV联盟 复核/纠错用。overwrite=True 时候选不再要求「有缺失字段」，
+    # 且允许用新抓到的核心字段覆盖已有值；strict_sources=True 时只用 sources 指定的源。
+    overwrite: bool = Query(False, description="True=允许覆盖已有核心字段（身高/三围/罩杯/出身/出道年/生日）")
+    strict_sources: bool = Query(False, description="True=只用 sources 指定的来源，不回退其他源")
 
 
 class BatchActorProfileScrapeResponse(BaseModel):
@@ -572,9 +582,20 @@ async def recalc_actor_movie_count(
 async def scrape_actor_profile(
     actor_id: int,
     module: str = Query("jav", description="模块名：jav/fc2/uncensored/chinese/western/pornhub"),
+    overwrite: bool = Query(False, description="True=用新抓到的核心字段覆盖已有值（纠错用）"),
+    sources: Optional[str] = Query(None, description="指定来源，逗号分隔（如 avleague）；指定后跳过 JavDB 直接走多源刮削"),
+    strict_sources: bool = Query(False, description="True=只用 sources 指定的来源，不回退其他源"),
 ):
-    """从 JavDB 抓取演员资料并更新数据库"""
+    """从 JavDB 抓取演员资料并更新数据库
+
+    默认「只填空不覆盖」；`overwrite=True` 时允许用新值覆盖
+    `OVERWRITE_PROFILE_FIELDS`（身高/三围/罩杯/出身/出道年/生日）里的已有值，
+    用于 AV联盟 复核纠错（例：维基把水森翠身高写成 165，AV联盟 为 178）。
+    """
     actor_cls = get_module_model(module, "actor")
+    preferred_sources = (
+        [s.strip() for s in sources.split(",") if s.strip()] if sources else None
+    )
 
     sess = await get_module_session(module)
     async with sess:
@@ -582,7 +603,8 @@ async def scrape_actor_profile(
         if not actor:
             raise HTTPException(status_code=404, detail="演员不存在")
 
-        scraped = await _scrape_javdb_actor_profile(actor)
+        # 指定了来源（如只用 AV联盟 复核）时跳过 JavDB，避免 JavDB 先写入旧值
+        scraped = {} if preferred_sources else await _scrape_javdb_actor_profile(actor)
         scrape_source = "javdb"
         profile_found = None
 
@@ -594,7 +616,10 @@ async def scrape_actor_profile(
             try:
                 from app.scraper.actor_profile_scrapers import get_actor_profile_scraper
                 prof = await get_actor_profile_scraper().get_profile(
-                    actor.name, getattr(actor, "name_jp", None)
+                    actor.name,
+                    getattr(actor, "name_jp", None),
+                    preferred_sources=preferred_sources,
+                    strict_sources=strict_sources,
                 )
                 if prof and getattr(prof, "name", None):
                     profile_found = prof
@@ -607,8 +632,12 @@ async def scrape_actor_profile(
                     }
                     for pf, af in field_mapping.items():
                         value = getattr(prof, pf, None)
-                        if value and hasattr(actor, af) and not getattr(actor, af, None):
-                            scraped[af] = value
+                        if not value or not hasattr(actor, af):
+                            continue
+                        existing = getattr(actor, af, None)
+                        if existing and not (overwrite and af in OVERWRITE_PROFILE_FIELDS):
+                            continue
+                        scraped[af] = value
                     if getattr(prof, "social_links", None) and not getattr(actor, "social_links", None):
                         scraped["social_links"] = json.dumps(prof.social_links, ensure_ascii=False)
                     # alias 用合并语义（保留已有，追加来源别名），不直接覆盖
@@ -636,16 +665,19 @@ async def scrape_actor_profile(
                 scraped_fields={},
             )
 
-        # 只填空，不覆盖人工/此前已写入的值（与批量刮削一致）
+        # 默认只填空，不覆盖人工/此前已写入的值（与批量刮削一致）；
+        # overwrite=True 时允许覆盖核心资料字段（纠错）。
         applied: dict = {}
         for field, value in scraped.items():
             if not hasattr(actor, field):
                 continue
+            current = getattr(actor, field, None)
             if field == "social_links" and isinstance(value, str):
-                if getattr(actor, "social_links", None):
+                if current:
                     continue
-            elif getattr(actor, field, None):
-                continue
+            elif current:
+                if not (overwrite and field in OVERWRITE_PROFILE_FIELDS):
+                    continue
             setattr(actor, field, value)
             applied[field] = value
 
@@ -1350,7 +1382,7 @@ async def batch_scrape_actor_profiles(
             for _f in ("birth_date", "height", "bust", "waist", "hip", "cup", "avatar_url"):
                 if hasattr(actor_cls, _f):
                     missing_cols.append(func.coalesce(getattr(actor_cls, _f), "") == "")
-            if missing_cols:
+            if missing_cols and not body.overwrite:
                 query = query.where(or_(*missing_cols))
             # 🔴 2026-12-04：多取 10 倍窗口，交给台账过滤冷却中的演员后再截断。
             # 原来直接 limit(N)：候选池里「怎么抓都补不齐」的人（AV联盟无条目）
@@ -1411,6 +1443,7 @@ async def batch_scrape_actor_profiles(
                     name=row_actor.name,
                     name_jp=getattr(row_actor, "name_jp", None),
                     preferred_sources=body.sources,
+                    strict_sources=body.strict_sources,
                 )
 
                 if profile and profile.name:
@@ -1450,7 +1483,10 @@ async def batch_scrape_actor_profiles(
                                 value = getattr(profile, profile_field)
                                 if value and hasattr(actor, actor_field):
                                     current_value = getattr(actor, actor_field)
-                                    if not current_value or current_value == "":
+                                    allow_overwrite = (
+                                        body.overwrite and actor_field in OVERWRITE_PROFILE_FIELDS
+                                    )
+                                    if allow_overwrite or not current_value or current_value == "":
                                         setattr(actor, actor_field, value)
                                         scraped_fields[actor_field] = value
 

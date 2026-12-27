@@ -36,6 +36,25 @@ from app.utils.http_client import AsyncHttpClient
 
 logger = logging.getLogger(__name__)
 
+#: 各来源页面用这些占位符表示「没有数据」，不能当真实资料写库。
+#: 2026-12-27：AV联盟 的 出身 一栏缺省是 "-"，此前只过滤了 "不明"，
+#: 导致服务器库里有 41 个演员的 birthplace 被写成 "-"。
+_PLACEHOLDER_TEXTS = {
+    "-", "－", "—", "–", "‐", "―", "−", "ー",
+    "不明", "非公開", "未公開", "なし", "無", "无", "未定", "不詳",
+    "n/a", "na", "none", "null", "?", "？",
+}
+
+
+def clean_profile_text(value) -> Optional[str]:
+    """清洗文本字段：空白与占位符（- / 不明 / 非公開 等）一律返回 None。"""
+    if value is None:
+        return None
+    s = str(value).replace("\u3000", " ").strip()
+    if not s or s in _PLACEHOLDER_TEXTS or s.lower() in _PLACEHOLDER_TEXTS:
+        return None
+    return s
+
 
 class _SourceBreaker:
     """源级熔断：某源连续失败达阈值后，冷却期内直接跳过，不再逐人白试。
@@ -342,7 +361,7 @@ class DMMActressScraper(BaseActorProfileScraper):
                         if cups:
                             profile.cup = cups[0].upper()
                     elif "出身地" in th:
-                        profile.birthplace = td
+                        profile.birthplace = clean_profile_text(td)
                     elif "血液型" in th:
                         pass  # 暂不存储
                     elif "趣味" in th or "特技" in th:
@@ -477,7 +496,7 @@ class JavWikiScraper(BaseActorProfileScraper):
                         if match := re.search(r"([A-Z])", td, re.I):
                             profile.cup = match.group(1).upper()
                     elif "Birthplace" in th or "出生地" in th:
-                        profile.birthplace = td
+                        profile.birthplace = clean_profile_text(td)
 
                 return profile
 
@@ -600,7 +619,7 @@ class AVOpenScraper(BaseActorProfileScraper):
                         if cups:
                             profile.cup = cups[0].upper()
                     elif "出身地" in th:
-                        profile.birthplace = td
+                        profile.birthplace = clean_profile_text(td)
 
                 return profile
 
@@ -990,13 +1009,19 @@ class AvLeagueScraper(BaseActorProfileScraper):
             "Accept-Language": "ja-JP,ja;q=0.9,en-US;q=0.8",
         }
 
-    async def _throttled_get(self, client, url: str) -> Optional[str]:
+    async def _throttled_get(
+        self, client, url: str, count_failure: bool = True
+    ) -> Optional[str]:
         """带节流与 429 退避的 GET。
 
         2026-12-04 实测：批量 200 人时前 17 个成功后 search.php 持续返回 429，
         整轮停滞。这里做两件事：
         1. 相邻请求间隔 ≥ _MIN_INTERVAL（2s）；
         2. 命中 429 后进入 _RATE_LIMIT_BACKOFF（60s）冷却，冷却后重试一次。
+
+        count_failure=False：仅用于 search.php 兜底探测。2026-12-27 起该接口对
+        部分出口 IP 恒定 403，但详情页/列表页仍 200 —— 不能因此把整个 avleague
+        源熔断掉（否则索引命中的演员也会被 should_skip 跳过）。
         """
         now = time.monotonic()
         if now < self._backoff_until:
@@ -1011,6 +1036,9 @@ class AvLeagueScraper(BaseActorProfileScraper):
             return text
         except Exception as e:
             if "403" in str(e):
+                if not count_failure:
+                    logger.debug(f"AV联盟 搜索接口 403（详情页/索引不受影响）: {url}")
+                    return None
                 # 🔴 2026-12-04：403 = Cloudflare 直接封 IP（不是限速）。当天 200+ 请求后
                 #    直连/项目代理/日本节点全部 403，且短时间内不会恢复。
                 #    这里记一次失败并让熔断器长时间打开（1 小时），批量期间直接跳过该源，
@@ -1023,6 +1051,8 @@ class AvLeagueScraper(BaseActorProfileScraper):
             if "429" in str(e):
                 # 429 也计入熔断：限速期内逐个演员干等 60s 会把整批拖死，
                 # 连续 3 次就整源跳过 30 分钟（期间走其他源补字段）。
+                if not count_failure:
+                    return None
                 SOURCE_BREAKER.record_failure(self.name)
                 if SOURCE_BREAKER.should_skip(self.name):
                     logger.warning(
@@ -1040,7 +1070,22 @@ class AvLeagueScraper(BaseActorProfileScraper):
             AvLeagueScraper._last_request_ts = time.monotonic()
 
     async def search(self, name: str) -> Optional[str]:
-        """站内搜索：/search/search.php?k={name}，返回匹配演员的详情页 URL"""
+        """按姓名找演员详情页 URL。
+
+        2026-12-27 起优先查本地女优索引（`avleague_index`，由可正常访问的女优
+        列表页离线建立）：站内搜索 `/search/search.php` 对部分出口 IP 恒定 403，
+        以前整源被跳过 → 身高只能落到维基（维基 infobox 常写错，如水森翠 178→165）。
+        索引未命中时再退回 search.php 探测一次（不记熔断失败）。
+        """
+        try:
+            from app.services import avleague_index
+
+            aid = await avleague_index.resolve_actress_id(name)
+            if aid:
+                return f"{self.base_url}/actress/{aid}.html"
+        except Exception as e:
+            logger.debug(f"AV联盟 索引查询失败 {name}: {e}")
+
         encoded = quote(name)
         search_url = f"{self.base_url}/search/search.php?k={encoded}"
 
@@ -1051,7 +1096,9 @@ class AvLeagueScraper(BaseActorProfileScraper):
         # 旧 xpath 只匹配 div ⇒ boxes 恒空 ⇒ 搜索永远返回 None。改为通配 tag。
         async with AsyncHttpClient(timeout=20, proxy="") as client:
             try:
-                html_text = await self._throttled_get(client, search_url)
+                html_text = await self._throttled_get(
+                    client, search_url, count_failure=False
+                )
                 if not html_text:
                     return None
 
@@ -1111,95 +1158,100 @@ class AvLeagueScraper(BaseActorProfileScraper):
         async with AsyncHttpClient(timeout=20) as client:
             try:
                 html_text = await self._throttled_get(client, url)
-                if not html_text:
-                    return None
-
-                html = etree.fromstring(html_text, etree.HTMLParser())
-
-                # 姓名与读音: <h1 id="j-prof">天神羽衣（あまがみうい）</h1>
-                h1_elems = html.xpath('//h1[@id="j-prof"]//text()')
-                if not h1_elems:
-                    h1_elems = html.xpath('//h1//text()')
-                raw_name = "".join(h1_elems).strip()
-                if not raw_name:
-                    return None
-
-                name = raw_name
-                reading = None
-                if match := re.search(r"^(.*?)[（(]([^）)]*)[）)]$", raw_name):
-                    name = match.group(1).strip()
-                    reading = match.group(2).strip()
-
-                profile = ActorProfile(name=name, source=self.name, source_url=url)
-                if reading:
-                    # 读音写入别名，便于按读音匹配；不覆盖 name_jp（保持日文名=汉字名，利于后续搜索）
-                    profile.alias = reading
-
-                # 头像：顔写真（-s.jpg 脸部小图）优先
-                avatar_elems = html.xpath('//img[contains(@alt, "顔写真")]/@src')
-                if not avatar_elems:
-                    avatar_elems = html.xpath('//img[contains(@src, "/image/act/")][1]/@src')
-                if avatar_elems:
-                    avatar = avatar_elems[0]
-                    if avatar.startswith("/"):
-                        avatar = f"{self.base_url}{avatar}"
-                    profile.avatar_url = avatar
-
-                # 资料表: <tr><th>日文标签</th><td>值</td></tr>
-                social_links = {}
-                for row in html.xpath('//tr[th]'):
-                    th = "".join(row.xpath(".//th//text()")).strip()
-                    td = "".join(row.xpath(".//td//text()")).strip()
-                    field_key = self._TH_FIELD_MAP.get(th, th)
-
-                    if field_key == "三围":
-                        # 格式: B:80（E） / W:56 / H:75
-                        if match := re.search(r"B[:：]?\s*(\d+)", td):
-                            profile.bust = int(match.group(1))
-                        if match := re.search(r"W[:：]?\s*(\d+)", td):
-                            profile.waist = int(match.group(1))
-                        if match := re.search(r"H[:：]?\s*(\d+)", td):
-                            profile.hip = int(match.group(1))
-                        if match := re.search(r"[（(]([A-Za-z])[）)]", td):
-                            profile.cup = match.group(1).upper()
-                    elif field_key == "身高":
-                        if match := re.search(r"(\d+)", td):
-                            profile.height = int(match.group(1))
-                    elif field_key == "出生日期":
-                        # 格式: 2004年9月1日（21歳）
-                        if match := re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", td):
-                            profile.birth_date = (
-                                f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
-                            )
-                        if match := re.search(r"(\d{1,3})歳", td):
-                            profile.age = int(match.group(1))
-                    elif field_key == "出生地":
-                        if td and td != "不明":
-                            profile.birthplace = td
-                    elif field_key == "出道":
-                        if match := re.search(r"(\d{4})", td):
-                            profile.debut_year = int(match.group(1))
-                    elif field_key in ("推特", "Instagram"):
-                        link_elems = row.xpath('.//td//a/@href')
-                        if link_elems:
-                            key = "twitter" if field_key == "推特" else "instagram"
-                            social_links[key] = link_elems[0]
-                    elif field_key == "标签":
-                        # AV联盟"タグ"行: <a>可愛い</a>、<a>20代</a>…（风格/年龄类标签）
-                        tag_elems = row.xpath('.//td//a//text()')
-                        tags = [t.strip() for t in tag_elems if t.strip()]
-                        if tags:
-                            profile.tags = tags
-
-                if social_links:
-                    profile.social_links = social_links
-
-                return profile
-
             except Exception as e:
                 logger.debug(f"AV联盟 抓取失败 {url}: {e}")
+                return None
+        if not html_text:
+            return None
+        return self.parse_profile_html(html_text, url)
 
-        return None
+    def parse_profile_html(self, html_text: str, url: str) -> Optional[ActorProfile]:
+        """解析 AV联盟 演员详情页 HTML（与抓取分离，便于离线批量脚本/单测复用）。"""
+        try:
+            html = etree.fromstring(html_text, etree.HTMLParser())
+
+            # 姓名与读音: <h1 id="j-prof">天神羽衣（あまがみうい）</h1>
+            h1_elems = html.xpath('//h1[@id="j-prof"]//text()')
+            if not h1_elems:
+                h1_elems = html.xpath('//h1//text()')
+            raw_name = "".join(h1_elems).strip()
+            if not raw_name:
+                return None
+
+            name = raw_name
+            reading = None
+            if match := re.search(r"^(.*?)[（(]([^）)]*)[）)]$", raw_name):
+                name = match.group(1).strip()
+                reading = match.group(2).strip()
+
+            profile = ActorProfile(name=name, source=self.name, source_url=url)
+            if reading:
+                # 读音写入别名，便于按读音匹配；不覆盖 name_jp（保持日文名=汉字名，利于后续搜索）
+                profile.alias = reading
+
+            # 头像：顔写真（-s.jpg 脸部小图）优先
+            avatar_elems = html.xpath('//img[contains(@alt, "顔写真")]/@src')
+            if not avatar_elems:
+                avatar_elems = html.xpath('//img[contains(@src, "/image/act/")][1]/@src')
+            if avatar_elems:
+                avatar = avatar_elems[0]
+                if avatar.startswith("/"):
+                    avatar = f"{self.base_url}{avatar}"
+                profile.avatar_url = avatar
+
+            # 资料表: <tr><th>日文标签</th><td>值</td></tr>
+            social_links = {}
+            for row in html.xpath('//tr[th]'):
+                th = "".join(row.xpath(".//th//text()")).strip()
+                td = "".join(row.xpath(".//td//text()")).strip()
+                field_key = self._TH_FIELD_MAP.get(th, th)
+
+                if field_key == "三围":
+                    # 格式: B:80（E） / W:56 / H:75
+                    if match := re.search(r"B[:：]?\s*(\d+)", td):
+                        profile.bust = int(match.group(1))
+                    if match := re.search(r"W[:：]?\s*(\d+)", td):
+                        profile.waist = int(match.group(1))
+                    if match := re.search(r"H[:：]?\s*(\d+)", td):
+                        profile.hip = int(match.group(1))
+                    if match := re.search(r"[（(]([A-Za-z])[）)]", td):
+                        profile.cup = match.group(1).upper()
+                elif field_key == "身高":
+                    if match := re.search(r"(\d+)", td):
+                        profile.height = int(match.group(1))
+                elif field_key == "出生日期":
+                    # 格式: 2004年9月1日（21歳）
+                    if match := re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", td):
+                        profile.birth_date = (
+                            f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+                        )
+                    if match := re.search(r"(\d{1,3})歳", td):
+                        profile.age = int(match.group(1))
+                elif field_key == "出生地":
+                    profile.birthplace = clean_profile_text(td)
+                elif field_key == "出道":
+                    if match := re.search(r"(\d{4})", td):
+                        profile.debut_year = int(match.group(1))
+                elif field_key in ("推特", "Instagram"):
+                    link_elems = row.xpath('.//td//a/@href')
+                    if link_elems:
+                        key = "twitter" if field_key == "推特" else "instagram"
+                        social_links[key] = link_elems[0]
+                elif field_key == "标签":
+                    # AV联盟"タグ"行: <a>可愛い</a>、<a>20代</a>…（风格/年龄类标签）
+                    tag_elems = row.xpath('.//td//a//text()')
+                    tags = [t for t in (clean_profile_text(x) for x in tag_elems) if t]
+                    if tags:
+                        profile.tags = tags
+
+            if social_links:
+                profile.social_links = social_links
+
+            return profile
+
+        except Exception as e:
+            logger.debug(f"AV联盟 解析失败 {url}: {e}")
+            return None
 
 
 # ==========================================
@@ -1515,6 +1567,7 @@ class ActorProfileScraper:
         name: str,
         name_jp: Optional[str] = None,
         preferred_sources: Optional[list[str]] = None,
+        strict_sources: bool = False,
     ) -> Optional[ActorProfile]:
         """按源序**逐字段合并**演员资料（2026-12-04 改造）。
 
@@ -1535,9 +1588,16 @@ class ActorProfileScraper:
                         scrapers_to_use.append(scraper)
                         break
 
-        for scraper in self._scrapers:
-            if scraper not in scrapers_to_use:
-                scrapers_to_use.append(scraper)
+        # strict_sources=True：只用 preferred_sources 指定的源（如「只用 AV联盟 复核身高」），
+        # 不再追加其他源兜底 —— 否则 AV联盟 未收录的演员会落到维基写入低可信数据。
+        if not strict_sources:
+            for scraper in self._scrapers:
+                if scraper not in scrapers_to_use:
+                    scrapers_to_use.append(scraper)
+
+        if strict_sources and not scrapers_to_use:
+            logger.warning(f"严格来源模式但未匹配到任何来源: {preferred_sources}")
+            return None
 
         merged = ActorProfile(name=name)
         used: list[str] = []
