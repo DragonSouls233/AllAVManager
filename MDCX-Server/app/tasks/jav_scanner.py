@@ -18,6 +18,32 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# 2026-12-28：目录名形如 "Rio（柚木ティナ）"（短拉丁艺名 + 括号内日文原名）。
+# 若把整串直接写成 movies.actor，演员列表的 _real_actor_names 会经
+# clean_alias_parens 清洗成 "Rio"，导致整串被 _is_real_actor 判为孤儿而消失，
+# 该目录下所有作品在演员页不可见。扫描入库前统一取括号内的日文规范名。
+_PAREN_ACTOR_RE = re.compile(r"^(.{1,8}?)\s*[（(]([^()（）]{2,})[）)]$")
+_JP_NAME_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+
+
+def normalize_folder_actor_name(name: str) -> str:
+    """把 'Rio（柚木ティナ）' 这类「短拉丁艺名（日文原名）」目录规范化为日文原名。
+
+    仅当括号前是不含日文的短拉丁名（≤6 字符）、括号内是含日文的名称时才改写；
+    '森沢かな（飯岡かなこ）' 等日文主名目录保持原样，避免影响既有演员归属。
+    """
+    s = (name or "").strip()
+    m = _PAREN_ACTOR_RE.match(s)
+    if not m:
+        return s
+    base, inner = m.group(1).strip(), m.group(2).strip()
+    if not base or len(base) > 6 or _JP_NAME_RE.search(base):
+        return s
+    if not _JP_NAME_RE.search(inner):
+        return s
+    return inner
+
+
 # ══════════════════════════════════════════════════════════════════════
 # 🔴 2026-10-05 修复（实测 jav.db 有 256 条 pending 的 output_dir 全空，
 #    但磁盘上 movie.nfo 266/266、poster.jpg 257/266 全部存在）：
@@ -298,6 +324,7 @@ class JavScanner(BaseScanner):
             "movies_ltx_upgraded": 0,
             "ltx_dir_non_ltx": 0, "ltx_dir_non_ltx_samples": [],
             "skipped_duplicate": 0, "skipped_ext": 0, "skipped_no_code": 0,
+            "skipped_channel_dir": 0,
             "actors": set(),
         }
         media_dir = Path(media_dir)
@@ -415,8 +442,16 @@ class JavScanner(BaseScanner):
             walk_entries = await asyncio.to_thread(iter_media_entries, media_dir)
             pending_movies: list[JavMovie] = []
             for root, dirs, files in walk_entries:
-                # 收集当前目录的演员信息
                 dir_path = Path(root)
+                # 🔴 2026-12-28：JAV 的 media_dirs 含整盘 P:\，其中 P:\中国\[Channel] xxx
+                # 是 PORNHUB 频道目录（pornhub_scanner 的目录命名特征）。jav 扫描器
+                # 原先没有 [Channel] 排除规则，导致 2026-12-26 扫描把 11 部 PH 视频误当
+                # JAV 入库，并被 fc2search / pornhub_api 刮出脏数据。
+                # 按路径组件跳过 [Channel] 目录：仅作用于 jav 扫描，pornhub 扫描不受影响。
+                if any("[channel]" in part.casefold() for part in dir_path.parts):
+                    result["skipped_channel_dir"] += 1
+                    continue
+                # 收集当前目录的演员信息
                 # 同目录外挂字幕 stem 集合（零额外 IO：files 已含目录下全部文件）
                 sub_stems = dir_subtitle_stems(files)
 
@@ -937,6 +972,8 @@ class JavScanner(BaseScanner):
 
         for folder in check_folders:
             name = folder.name if hasattr(folder, "name") else str(folder)
+            # 2026-12-28：'Rio（柚木ティナ）' → '柚木ティナ'，避免带括号整串被演员页过滤
+            name = normalize_folder_actor_name(name)
             # 跳过日期前缀目录，如 [2020-02-06]...
             if re.match(r'^\[\d{4}-\d{2}-\d{2}\]', name):
                 continue
