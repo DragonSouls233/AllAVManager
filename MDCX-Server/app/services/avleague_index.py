@@ -19,6 +19,7 @@ av-league 的站内搜索接口 `/search/search.php` 对部分出口 IP 直接�
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import os
@@ -33,8 +34,11 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.av-league.com"
 LIST_URL = BASE_URL + "/actress-list/all-3/all_all_default_{page}.html"
+DETAIL_URL = BASE_URL + "/actress/{id}.html"
+SITEMAP_URL = BASE_URL + "/sitemap-actress-images.xml.gz"
 MAX_PAGES = 120
-DEFAULT_DELAY = 1.0          # 相邻列表页请求间隔（秒），避免触发 Cloudflare 限速
+MAX_SITEMAP_EXTRA = 400     # 站点地图补充抓取上限（列表页之外的女优）
+DEFAULT_DELAY = 1.0          # 相邻请求间隔（秒），避免触发 Cloudflare 限速
 STALE_SECONDS = 7 * 24 * 3600  # 超过 7 天视为过期，下次查询时自动刷新
 
 _HEADERS = {
@@ -47,6 +51,22 @@ _STRIP_RE = re.compile(
     r"[\s\u3000・,，、.。_\-—–~～!！?？:：;；'\"“”‘’()（）\[\]【】<>《》|/\\]+"
 )
 _PAREN_RE = re.compile(r"[（(][^）)]*[）)]")
+
+# 简繁/异体字 → 日文常用写法（库里的中文简体名要能匹配站点的日文汉字名，
+# 如「北條麻妃」↔「北条麻妃」、「园田美樱」→「園田美桜」、「雏」→「雛」）
+_S2J = str.maketrans({
+    "條": "条", "澤": "沢", "邊": "辺", "廣": "広", "濱": "浜", "澁": "渋", "櫻": "桜",
+    "龍": "竜", "豐": "豊", "藝": "芸", "齊": "斉", "鐵": "鉄", "亞": "亜", "實": "実",
+    "寧": "寧", "繩": "縄", "鄉": "郷", "響": "響", "須": "須", "飯": "飯", "穗": "穂",
+    "惠": "恵", "德": "徳", "榮": "栄", "薰": "薫", "遊": "遊", "姬": "姫", "姊": "姉",
+    "园": "園", "樱": "桜", "雏": "雛", "泽": "沢", "边": "辺", "广": "広", "滨": "浜",
+    "涩": "渋", "叶": "葉", "绫": "綾", "绪": "緒", "绘": "絵", "纱": "紗", "织": "織",
+    "濑": "瀬", "户": "戸", "冈": "岡", "桥": "橋", "黑": "黒", "丰": "豊", "龙": "竜",
+    "艺": "芸", "齐": "斉", "铁": "鉄", "爱": "愛", "亚": "亜", "优": "優", "华": "華",
+    "丽": "麗", "莲": "蓮", "兰": "蘭", "风": "風", "云": "雲", "实": "実", "宫": "宮",
+    "宁": "寧", "凉": "涼", "冲": "沖", "绳": "縄", "乡": "郷", "响": "響", "树": "樹",
+    "须": "須", "饭": "飯", "岛": "島", "荣": "栄", "药": "薬", "游": "遊", "关": "関",
+})
 
 _cache: dict = {"path": "", "mtime": -1.0, "data": None}
 _lock: Optional[asyncio.Lock] = None
@@ -73,10 +93,10 @@ def index_path() -> Path:
 
 
 def normalize_name(name: str) -> str:
-    """规范化姓名用于匹配：全角转半角、去空白与标点、转小写。"""
+    """规范化姓名用于匹配：全角转半角、简繁异体归一、去空白与标点、转小写。"""
     if not name:
         return ""
-    s = unicodedata.normalize("NFKC", str(name)).strip()
+    s = unicodedata.normalize("NFKC", str(name)).strip().translate(_S2J)
     return _STRIP_RE.sub("", s).lower()
 
 
@@ -243,13 +263,91 @@ def _get_lock() -> asyncio.Lock:
     return _lock
 
 
+async def _augment_from_sitemap(
+    client, entries: dict, delay: float, alias_entries: Optional[list] = None
+) -> int:
+    """从 `sitemap-actress-images.xml.gz` 找「列表页之外」的女优 id 并抓 h1 补姓名。
+
+    列表页（/actress-list/all-3/...）只包含参与排行的女优（84 页 ≈ 5000 人）；
+    站点地图里另有约 240 个 `/works-list/actress/{id}_images_all_1.html` 条目，
+    对应引退/老牌或改名前后的女优（如 新妻ゆうか 37965 → 301 → 39671 YUUKA、
+    稲場るか 1471 → 301 → 36853 莉々はるか、高園るりあ 1384 → 一乃瀬るりあ）。
+
+    改过名的条目 h1 形如「主名（读音）別名 : 旧名、别名…」，旧名/别名也作为独立
+    条目写入索引（同一 id），这样按库里的旧名也能命中。
+    """
+    import httpx
+
+    try:
+        raw = await client.get_bytes(SITEMAP_URL, headers=_HEADERS)
+    except Exception as e:
+        logger.debug(f"AV联盟 站点地图下载失败: {e}")
+        return 0
+    if not raw:
+        return 0
+    try:
+        text = gzip.decompress(raw).decode("utf-8", errors="ignore")
+    except Exception:
+        text = raw.decode("utf-8", errors="ignore")
+    sm_ids = {int(x) for x in re.findall(r"/works-list/actress/(\d+)_", text)}
+    # 主 sitemap.xml 里还有少量 `/actress/{id}.html` 条目不在上面的图片站点地图里
+    # （约 10 个，多为新收录/改名；其中部分已 410 删除，抓不到就自然跳过）
+    try:
+        raw2 = await client.get_bytes(BASE_URL + "/sitemap.xml", headers=_HEADERS)
+        if raw2:
+            sm_ids |= {int(x) for x in re.findall(r"/actress/(\d+)\.html", raw2.decode("utf-8", errors="ignore"))}
+    except Exception as e:
+        logger.debug(f"AV联盟 主站点地图下载失败: {e}")
+    missing = sorted(sm_ids - set(entries))[:MAX_SITEMAP_EXTRA]
+    if not missing:
+        return 0
+    added = 0
+    aliases: list[dict] = []
+    async with httpx.AsyncClient(timeout=20, follow_redirects=True) as hc:
+        for aid in missing:
+            try:
+                r = await hc.get(DETAIL_URL.format(id=aid), headers=_HEADERS)
+                html = r.text if r.status_code == 200 and len(r.text) > 2000 else ""
+            except Exception:
+                html = ""
+            if html:
+                m = re.search(r'<h1[^>]*id="j-prof"[^>]*>(.*?)</h1>', html, re.S)
+                if m:
+                    raw_name = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+                    extra: list[str] = []
+                    if "別名" in raw_name:
+                        head, _, tail = raw_name.partition("別名")
+                        raw_name = head.strip(" \u3000:：")
+                        extra = [x.strip() for x in re.split(r"[、,，/／]", tail.strip(" \u3000:：")) if x.strip()]
+                    nm = re.sub(r"[（(][^）)]*[）)]$", "", raw_name).strip()
+                    if nm and aid not in entries:
+                        entries[aid] = nm
+                        added += 1
+                    for a in extra:
+                        if a and a != nm:
+                            aliases.append({"id": aid, "name": a})
+            await asyncio.sleep(delay)
+    if alias_entries is not None:
+        alias_entries.extend(aliases)
+    if aliases:
+        logger.info(f"AV联盟 站点地图补充别名 {len(aliases)} 条")
+    if added:
+        logger.info(f"AV联盟 索引站点地图补充 {added} 条（列表页之外的女优）")
+    return added
+
+
 async def refresh_index(
     force: bool = False,
     max_pages: int = MAX_PAGES,
     delay: float = DEFAULT_DELAY,
     timeout: int = 20,
+    include_sitemap: bool = True,
 ) -> dict:
-    """抓取女优列表页全量重建索引（幂等；并发调用串行化）。"""
+    """抓取女优列表页全量重建索引（幂等；并发调用串行化）。
+
+    include_sitemap=True 时额外读取 `sitemap-actress-images.xml.gz`，把「不在排行
+    列表里、但详情页仍存在」的女优（引退/老牌，约 240 人）也补进索引。
+    """
     async with _get_lock():
         if not force:
             data = _load()
@@ -263,8 +361,10 @@ async def refresh_index(
         from app.utils.http_client import AsyncHttpClient
 
         entries: dict[int, str] = {}
+        alias_entries: list[dict] = []
         pages = 0
         empty_streak = 0
+        sitemap_added = 0
         async with AsyncHttpClient(timeout=timeout, proxy="") as client:
             for page in range(1, max_pages + 1):
                 url = LIST_URL.format(page=page)
@@ -297,15 +397,24 @@ async def refresh_index(
                 logger.info(f"AV联盟 索引第 {page} 页: +{len(items)} 条，累计 {len(entries)}")
                 await asyncio.sleep(delay)
 
+            if entries and include_sitemap:
+                try:
+                    sitemap_added = await _augment_from_sitemap(
+                        client, entries, delay, alias_entries
+                    )
+                except Exception as e:
+                    logger.debug(f"AV联盟 站点地图补充失败: {e}")
+
         if not entries:
             logger.warning("AV联盟 索引刷新失败：未抓到任何条目（列表页不可用）")
             return {"refreshed": False, "error": "no entries", **status()}
 
         payload = {
             "updated_at": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-            "count": len(entries),
+            "count": len(entries) + len(alias_entries),
             "pages": pages,
-            "entries": [{"id": i, "name": n} for i, n in sorted(entries.items())],
+            "sitemap_added": sitemap_added,
+            "entries": [{"id": i, "name": n} for i, n in sorted(entries.items())] + alias_entries,
         }
         p = index_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -314,7 +423,13 @@ async def refresh_index(
         os.replace(tmp, p)
         _cache.update(path="", mtime=-1.0, data=None)
         logger.info(f"AV联盟 索引已更新: {len(entries)} 条 / {pages} 页 -> {p}")
-        return {"refreshed": True, "count": len(entries), "pages": pages, **status()}
+        return {
+            "refreshed": True,
+            "count": len(entries),
+            "pages": pages,
+            "sitemap_added": sitemap_added,
+            **status(),
+        }
 
 
 async def ensure_index(max_age_days: Optional[float] = None) -> dict:

@@ -1178,6 +1178,14 @@ class AvLeagueScraper(BaseActorProfileScraper):
             if not raw_name:
                 return None
 
+            # h1 可能是「主名（读音）別名 : 旧名、别名…」格式（改名前后的条目会这样写）
+            extra_aliases: list[str] = []
+            if "別名" in raw_name:
+                head, _, tail = raw_name.partition("別名")
+                raw_name = head.strip(" \u3000:：")
+                tail = tail.strip(" \u3000:：")
+                extra_aliases = [x.strip() for x in re.split(r"[、,，/／]", tail) if x.strip()]
+
             name = raw_name
             reading = None
             if match := re.search(r"^(.*?)[（(]([^）)]*)[）)]$", raw_name):
@@ -1185,9 +1193,15 @@ class AvLeagueScraper(BaseActorProfileScraper):
                 reading = match.group(2).strip()
 
             profile = ActorProfile(name=name, source=self.name, source_url=url)
+            aliases: list[str] = []
             if reading:
                 # 读音写入别名，便于按读音匹配；不覆盖 name_jp（保持日文名=汉字名，利于后续搜索）
-                profile.alias = reading
+                aliases.append(reading)
+            for a in extra_aliases:
+                if a and a not in aliases and a != name:
+                    aliases.append(a)
+            if aliases:
+                profile.alias = ",".join(aliases)
 
             # 头像：顔写真（-s.jpg 脸部小图）优先
             avatar_elems = html.xpath('//img[contains(@alt, "顔写真")]/@src')
