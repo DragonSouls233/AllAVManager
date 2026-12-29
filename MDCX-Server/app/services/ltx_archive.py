@@ -402,6 +402,11 @@ def upsert_items(items: list[dict], remote_updated_at=None, genres_map: dict | N
     2026-12-02：站点改版后新增多资源/日文原题/中文题材等字段。
     ``title`` 列继续存中文（旧前端零改动），日文原题另存 ``title_ja``；
     ``links_json`` 仍只存主链接（复制/播放链路不变），完整资源存 ``resources_json``。
+
+    🔴 2026-12-29 防回归：源站一旦返回 ``metadataIncluded=False`` 的降级响应，
+    全量 UPSERT 会把历史已存的所有下载链接覆盖成 ``[]``（正是本次「下载链接
+    全部消失」的直接原因）。现改为**链接空值不覆盖旧非空值**，只有源站明确给出
+    新链接才更新；修复数据需先跑通 ``POST /api/items/query`` 完整元数据同步。
     """
     init_db()
     now = datetime.datetime.now().isoformat(timespec="seconds")
@@ -426,8 +431,14 @@ def upsert_items(items: list[dict], remote_updated_at=None, genres_map: dict | N
                         code_norm=excluded.code_norm, title=excluded.title,
                         title_ja=excluded.title_ja, shot=excluded.shot,
                         actors_json=excluded.actors_json, primary_actor=excluded.primary_actor,
-                        cover_url=excluded.cover_url, links_json=excluded.links_json,
-                        resources_json=excluded.resources_json, genres_json=excluded.genres_json,
+                        cover_url=excluded.cover_url,
+                        links_json=CASE WHEN excluded.links_json IN ('', '[]')
+                                        AND COALESCE(links_json, '') NOT IN ('', '[]')
+                                        THEN links_json ELSE excluded.links_json END,
+                        resources_json=CASE WHEN excluded.resources_json IN ('', '[]')
+                                        AND COALESCE(resources_json, '') NOT IN ('', '[]')
+                                        THEN resources_json ELSE excluded.resources_json END,
+                        genres_json=excluded.genres_json,
                         genres_zh=excluded.genres_zh, director=excluded.director,
                         release_date=excluded.release_date, maker=excluded.maker, score=excluded.score,
                         score_raw=excluded.score_raw, votes=excluded.votes, comments=excluded.comments,
@@ -687,6 +698,7 @@ def record_sync_result(
     items: int | None = None,
     attempts: int = 1,
     error: str = "",
+    with_links: int | None = None,
 ) -> dict:
     """把「最近一次同步尝试」写盘，成功和失败都写。
 
@@ -704,6 +716,9 @@ def record_sync_result(
         "http": http,
         "count": count,
         "items": items,
+        # 2026-12-29：记录本次源站实际返回的带链接条数，用来识别
+        # 「同步 200 成功但链接为空」的降级响应（不再只看 HTTP 状态）。
+        "with_links": with_links,
         "attempts": attempts,
         "error": (error or "")[:300],
         # 上次「成功」的时间要保留，否则失败时无从判断到底多久没成功过
@@ -733,10 +748,18 @@ def snapshot_meta() -> dict:
     init_db()
     c = _conn()
     try:
-        row = c.execute("SELECT COUNT(*), MAX(fetched_at) FROM ltx_items").fetchone()
+        row = c.execute(
+            "SELECT COUNT(*), MAX(fetched_at), "
+            "SUM(CASE WHEN links_json IS NOT NULL AND links_json NOT IN ('', '[]') THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN resources_json IS NOT NULL AND resources_json NOT IN ('', '[]') THEN 1 ELSE 0 END) "
+            "FROM ltx_items"
+        ).fetchone()
     finally:
         c.close()
-    meta = {"count": row[0] or 0, "saved_at": row[1] or ""}
+    meta = {
+        "count": row[0] or 0, "saved_at": row[1] or "",
+        "with_links": row[2] or 0, "with_resources": row[3] or 0,
+    }
     st = read_sync_status()
     if st:
         meta.update(
@@ -746,6 +769,7 @@ def snapshot_meta() -> dict:
                 "last_try_ok": bool(st.get("ok")),
                 "last_http": st.get("http"),
                 "last_error": st.get("error") or "",
+                "last_with_links": st.get("with_links"),
                 "stale_hours": _stale_hours(st.get("last_ok_at") or ""),
             }
         )
@@ -1165,41 +1189,170 @@ def playlists_of_code(code: str) -> list[int]:
     return [r[0] for r in rows]
 
 
-def query_gap() -> dict:
-    """仅缺失（按 primary_actor 分组），供"补全"使用。"""
+def _claim_status_path() -> Path:
+    return archive_dir() / "_claim_status.json"
+
+
+def read_claim_status() -> dict:
+    try:
+        p = _claim_status_path()
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:
+        return {}
+
+
+def record_claim_result(quota: dict | None, count: int, error: str = "") -> dict:
+    """落盘最近一次领取结果与当日额度，供前端显示「今日剩余 N/120」。"""
+    st = {
+        "at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "count": count,
+        "quota": quota or {},
+        "error": (error or "")[:300],
+    }
+    try:
+        _claim_status_path().write_text(
+            json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+    except Exception:
+        logger.debug("[ltx] 写领取状态失败", exc_info=True)
+    return st
+
+
+def apply_claimed_links(results: list[dict]) -> int:
+    """把 ``/api/resources/claim`` 返回的真实链接写回 ltx_items。
+
+    同时更新 ``resources_json`` 里对应 ``id`` 的 ``link`` 字段和 ``links_json`` 主链接，
+    这样详情页多资源列表与卡片「复制链接」都能直接拿到链接，无需重复领取。
+    """
+    init_db()
+    c = _conn()
+    n = 0
+    try:
+        for r in results or []:
+            code = str(r.get("code") or "").strip()
+            link = str(r.get("link") or "").strip()
+            rid = str(r.get("resourceId") or "").strip()
+            if not code or not link:
+                continue
+            row = c.execute(
+                "SELECT links_json, resources_json FROM ltx_items WHERE code=?", (code,)
+            ).fetchone()
+            if not row:
+                continue
+            try:
+                links = json.loads(row[0] or "[]")
+            except Exception:  # noqa: BLE001
+                links = []
+            try:
+                resources = json.loads(row[1] or "[]")
+            except Exception:  # noqa: BLE001
+                resources = []
+            for res in resources:
+                if isinstance(res, dict) and (not rid or res.get("id") == rid) and not res.get("link"):
+                    res["link"] = link
+                    if rid:
+                        break
+            if link not in links:
+                links = [link] + links
+            c.execute(
+                "UPDATE ltx_items SET links_json=?, resources_json=? WHERE code=?",
+                (json.dumps(links, ensure_ascii=False),
+                 json.dumps(resources, ensure_ascii=False), code),
+            )
+            n += 1
+        c.commit()
+    finally:
+        c.close()
+    return n
+
+
+def claimable_items(limit: int = 60) -> list[dict]:
+    """挑「本地缺失 + 有 resources 但尚未领到 link」的作品，供按需领取。"""
     init_db()
     local = local_jav_ltx_codes()
     c = _conn()
     try:
         rows = c.execute(
-            "SELECT code, code_norm, title, primary_actor, cover_url, cover_file, links_json "
-            "FROM ltx_items"
+            "SELECT code, code_norm, primary_actor, resources_json FROM ltx_items ORDER BY code"
+        ).fetchall()
+    finally:
+        c.close()
+    out: list[dict] = []
+    for code, norm, actor, rj in rows:
+        if norm_ltx_code(norm or str(code).upper()) in local:
+            continue
+        try:
+            resources = json.loads(rj or "[]")
+        except Exception:  # noqa: BLE001
+            resources = []
+        if not resources or not isinstance(resources[0], dict):
+            continue
+        if resources[0].get("link"):
+            continue
+        out.append({
+            "code": code,
+            "resourceId": str(resources[0].get("id") or ""),
+            "actor": actor or "",
+        })
+        if len(out) >= max(1, int(limit or 60)):
+            break
+    return out
+
+
+def query_gap() -> dict:
+    """缺失作品（按 primary_actor 分组），供"补全"使用。
+
+    2026-12-29：源站目录接口不再返回 link，只给 resources（含 id/name/type/size），
+    真实链接须 /api/resources/claim 按需领取。因此有 resources 的缺失作品也纳入列表，
+    前端展示「领取链接」按钮；``missing_with_links`` 仍单独统计已带链接条数。
+    """
+    init_db()
+    local = local_jav_ltx_codes()
+    c = _conn()
+    try:
+        rows = c.execute(
+            "SELECT code, code_norm, title, primary_actor, cover_url, cover_file, "
+            "links_json, resources_json FROM ltx_items"
         ).fetchall()
     finally:
         c.close()
     by_actor: dict[str, dict] = {}
     total = 0
     missing_with_links = 0
-    for code, norm, title, actor, cover_url, cover_file, lj in rows:
+    missing_with_resources = 0
+    for code, norm, title, actor, cover_url, cover_file, lj, rj in rows:
         total += 1
         norm = norm or str(code).upper()
         actor = actor or "(未知演员)"
         try:
             links = json.loads(lj or "[]")
-        except Exception:
+        except Exception:  # noqa: BLE001
             links = []
+        try:
+            resources = json.loads(rj or "[]")
+        except Exception:  # noqa: BLE001
+            resources = []
         g = by_actor.setdefault(actor, {"online": 0, "have": 0, "missing": []})
         g["online"] += 1
         if norm_ltx_code(norm) in local:
             g["have"] += 1
-        elif links:
-            missing_with_links += 1
+        elif links or resources:
+            if links:
+                missing_with_links += 1
+            if resources:
+                missing_with_resources += 1
+                # 关键字段透传，供前端「领取链接」按 resourceId 精确领取
+                resources = [
+                    {k: v for k, v in r.items() if k in ("id", "name", "type", "size", "added_at", "link")}
+                    for r in resources[:5] if isinstance(r, dict)
+                ]
             g["missing"].append(
                 {
                     "code": code,
                     "title": title or "",
                     "cover": _cover_view(norm, cover_file, cover_url),
                     "links": links,
+                    "resources": resources,
                 }
             )
     groups = []
@@ -1226,6 +1379,8 @@ def query_gap() -> dict:
         "actor_total": len(by_actor),
         "new_actor_total": new_cnt,
         "missing_with_links": missing_with_links,
+        "missing_with_resources": missing_with_resources,
+        "claim_status": read_claim_status(),
         "groups": groups,
     }
 

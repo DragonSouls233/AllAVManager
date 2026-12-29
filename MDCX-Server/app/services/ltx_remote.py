@@ -43,8 +43,15 @@ logger = logging.getLogger(__name__)
 ORIGIN = "https://ltxlib.dpdns.org"
 SESSION_PATH = "/api/crypto/session"
 ITEMS_PATH = "/api/items"
+# 2026-12-29：源站把 GET /api/items 降级为「轻量目录」（metadataIncluded=False，
+# 不含 link/resources），完整元数据须走 POST /api/items/query + metadata=true。
+QUERY_PATH = "/api/items/query"
+# 2026-12-29 二次探测：源站把真实下载链接从目录接口彻底移除，改为
+# POST /api/resources/claim 按需领取（按账号等级每日限额，当前 tier=1 → 120/天）。
+CLAIM_PATH = "/api/resources/claim"
 VERSION_TAG = "ltx-api-response-v1"
 PAGE_LIMIT = 100
+QUERY_LIMIT = 60  # 与源站前端 Kl=60 一致，避免超过服务端分页上限
 MAX_PAGES = 500
 # 🔴 会话级 cookie：必须由握手响应 ``Set-Cookie`` 下发（Path=/api），
 # **绝不能用外部复制来的值预置**。2026-12-03 实测：预置 ltx_crypto 后 jar 里同时存在
@@ -66,8 +73,20 @@ class LtxRemoteError(RuntimeError):
     """抓取/解密类错误。"""
 
 
+class LtxRateLimitedError(LtxRemoteError):
+    """源站持续返回 HTTP 429（限流）；应立即停止请求并进入冷却，不再重试/回退。"""
+
+
 class LtxAuthError(LtxRemoteError):
     """需要人机验证 / 凭证失效（不应重试）。"""
+
+
+class LtxQuotaError(LtxRemoteError):
+    """当日资源领取额度耗尽（不应重试）。"""
+
+    def __init__(self, message: str, quota: dict | None = None):
+        super().__init__(message)
+        self.quota = quota or {}
 
 
 def _b64u_enc(b: bytes) -> str:
@@ -228,27 +247,44 @@ class LtxClient:
         if not self.sid or not self._key:
             self._establish()
 
-    def _raw_get(self, path: str, params: dict | None):
+    def _raw_request(self, method: str, path: str, params: dict | None = None,
+                     json_body: dict | None = None):
         rid = _b64u_enc(os.urandom(16))
         headers = self._base_headers()
         headers["X-LTX-Session"] = self.sid or ""
         headers["X-LTX-Request"] = rid
-        r = self.sess.get(
-            ORIGIN + path, headers=headers, params=params,
-            timeout=self.timeout, verify=False, proxies=self.proxies,
+        kwargs = dict(
+            headers=headers, timeout=self.timeout,
+            verify=False, proxies=self.proxies,
         )
+        if method.upper() == "POST":
+            headers["Content-Type"] = "application/json"
+            kwargs["json"] = json_body or {}
+        else:
+            kwargs["params"] = params
+        r = self.sess.request(method.upper(), ORIGIN + path, **kwargs)
         u = urllib.parse.urlsplit(r.url)
         req_path = u.path + (("?" + u.query) if u.query else "")
         ct = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
         return r, rid, req_path, ct
 
     def _get_json(self, path: str, params: dict | None = None) -> dict:
+        return self._request_json("GET", path, params=params)
+
+    def _post_json(self, path: str, body: dict | None = None) -> dict:
+        return self._request_json("POST", path, json_body=body)
+
+    def _request_json(self, method: str, path: str, params: dict | None = None,
+                      json_body: dict | None = None) -> dict:
         last: Exception | None = None
         net_fail = 0
+        rate_fail = 0
         for attempt in range(8):
             self._ensure()
             try:
-                r, rid, req_path, ct = self._raw_get(path, params)
+                r, rid, req_path, ct = self._raw_request(
+                    method, path, params=params, json_body=json_body
+                )
             except (requests.Timeout, requests.ConnectionError) as e:
                 net_fail += 1
                 last = LtxRemoteError(
@@ -258,11 +294,33 @@ class LtxClient:
                     break
                 wait = min(2 * net_fail, 12)
                 logger.warning(
-                    "[ltx] 请求 %s 网络异常，%ss 后重试(%d/%d)",
-                    path, wait, net_fail, NET_RETRY,
+                    "[ltx] 请求 %s %s 网络异常，%ss 后重试(%d/%d)",
+                    method, path, wait, net_fail, NET_RETRY,
                 )
                 time.sleep(wait)
                 continue  # 复用已建立的会话，不触发 1 次/分钟握手限流
+            if r.status_code == 403:
+                try:
+                    info = r.json()
+                except Exception:  # noqa: BLE001
+                    info = {}
+                if (info or {}).get("reason") == "verify":
+                    raise LtxAuthError(
+                        "LTX 站点拒绝了当前凭证（%s）：ltx_pass 已失效，"
+                        "请在「JAV · LTX 库」页点『凭证设置』重新从浏览器复制 Cookie"
+                        % ORIGIN
+                    )
+            if r.status_code == 429:
+                try:
+                    info = r.json()
+                except Exception:  # noqa: BLE001
+                    info = {}
+                if (info or {}).get("reason") == "dailyQuotaExceeded":
+                    raise LtxQuotaError(
+                        "LTX 当日领取额度已用完（%s）" % (info.get("error") or "dailyQuotaExceeded"),
+                        info.get("quota"),
+                    )
+                # 其余 429 走下方临时故障退避
             if r.status_code == 428:
                 # 只有 428 才代表会话失效：丢弃会话重建（握手 1 次/分钟限流，别多触发）
                 last = LtxRemoteError("HTTP 428（会话失效）")
@@ -281,9 +339,18 @@ class LtxClient:
                     ra = 0
                 wait = min(ra or (2 ** attempt), 15)
                 last = LtxRemoteError("HTTP %s（临时故障）" % r.status_code)
+                if r.status_code == 429:
+                    rate_fail += 1
+                    # 2026-12-29：源站对 /api/items/query 限流时，旧版 8×15s 重试
+                    # + 外层 2 次 + legacy 回退会卡满 240s，直接把前端拖到 axios 超时。
+                    # 连续 3 次 429 即判定源站限流，快速失败让调用方进入冷却。
+                    if rate_fail >= 3:
+                        raise LtxRateLimitedError(
+                            "LTX 源站限流 HTTP 429（连续 %d 次），请稍后再试" % rate_fail
+                        )
                 logger.warning(
-                    "[ltx] 请求 %s HTTP %s（临时故障），%ss 后重试 %d/8（保持会话）",
-                    path, r.status_code, wait, attempt + 1,
+                    "[ltx] 请求 %s %s HTTP %s（临时故障），%ss 后重试 %d/8（保持会话）",
+                    method, path, r.status_code, wait, attempt + 1,
                 )
                 time.sleep(wait)
                 continue
@@ -298,7 +365,7 @@ class LtxClient:
                 try:
                     iv = _b64u_dec(env.get("iv"))
                     data = _b64u_dec(env.get("body"))
-                    aad = _aad(self.sid, rid, "GET", req_path, r.status_code, enc)
+                    aad = _aad(self.sid, rid, method, req_path, r.status_code, enc)
                     pt = AESGCM(self._key).decrypt(iv, data, aad)
                 except Exception as e:  # noqa: BLE001
                     last = LtxRemoteError("LTX 响应解密失败: %s" % type(e).__name__)
@@ -311,12 +378,162 @@ class LtxClient:
             if r.status_code == 200:
                 return r.json()
             raise LtxRemoteError(
-                "LTX 请求失败 HTTP %s: %s" % (r.status_code, (r.text or "")[:160])
+                "LTX 请求 %s %s 失败 HTTP %s: %s"
+                % (method, path, r.status_code, (r.text or "")[:160])
             )
         raise last or LtxRemoteError("LTX 请求重试耗尽")
 
+    @staticmethod
+    def _normalize_items(items: list) -> tuple[int, int, int]:
+        """把每条的下载链接统一归一到 ``links``（主链接数组），并返回统计。
+
+        🔴 2026-12-29 根因：站点改版后 ``GET /api/items`` 只给轻量目录
+        （``metadataIncluded=False``，``link`` 恒为空），完整链接必须走
+        ``POST /api/items/query`` 且 ``metadata=true``；此外部分条目只有
+        ``resources`` 而无顶层 ``link``，需从 resources[0] 补主链接。
+        """
+        n_link = n_res = n_sub = 0
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            resources = it.get("resources")
+            if not isinstance(resources, list):
+                resources = []
+            if resources:
+                n_res += 1
+            links = it.get("links")
+            if isinstance(links, list):
+                links = [str(x).strip() for x in links if str(x or "").strip()]
+            else:
+                link = it.get("link")
+                if isinstance(link, list):
+                    links = [str(x).strip() for x in link if str(x or "").strip()]
+                elif isinstance(link, str) and link.strip():
+                    links = [link.strip()]
+                else:
+                    links = []
+            if not links and resources:
+                first = resources[0]
+                if isinstance(first, dict) and str(first.get("link") or "").strip():
+                    links = [str(first["link"]).strip()]
+            it["links"] = links
+            if links:
+                n_link += 1
+            if it.get("subtitle"):
+                n_sub += 1
+        return n_link, n_res, n_sub
+
+    def claim_resources(self, items: list[dict]) -> dict:
+        """按需领取下载链接，``items=[{"code": "IPX-726", "resourceId": "res:..."}]``。
+
+        2026-12-29 源站改版：目录接口不再返回 link，真实链接须经本接口领取，
+        按账号等级每日限额（当前 tier=1 → 120/天），额度耗尽抛 ``LtxQuotaError``。
+        返回 ``{"quota": {...}, "results": [{"code", "resourceId", "link"}]}``。
+        """
+        out: dict = {"quota": {}, "results": []}
+        clean = []
+        for x in (items or []):
+            code = str((x or {}).get("code") or "").strip().upper()
+            if not code:
+                continue
+            rid = str((x or {}).get("resourceId") or "").strip()
+            clean.append({"code": code} if not rid else {"code": code, "resourceId": rid})
+        for i in range(0, len(clean), QUERY_LIMIT):
+            batch = clean[i:i + QUERY_LIMIT]
+            d = self._post_json(CLAIM_PATH, {"items": batch})
+            if isinstance(d.get("quota"), dict):
+                out["quota"] = d["quota"]
+            for r in (d.get("results") or []):
+                if isinstance(r, dict) and r.get("code") and r.get("link"):
+                    out["results"].append(r)
+            if out["quota"].get("remaining") == 0:
+                break
+        return out
+
+    def fetch_items_by_codes(self, codes: list[str]) -> list[dict]:
+        """按番号精确查询完整元数据（含下载链接），对齐源站前端 ``gu()``。
+
+        用于单条/小批量补链与诊断，不必为了一两部重新拉全量 1.3 万条。
+        """
+        want = [str(c or "").strip().upper() for c in (codes or [])]
+        want = [c for c in want if c]
+        out: list = []
+        for i in range(0, len(want), QUERY_LIMIT):
+            batch = want[i:i + QUERY_LIMIT]
+            d = self._post_json(QUERY_PATH, {
+                "wantCodes": batch, "status": "all",
+                "metadata": True, "limit": len(batch),
+            })
+            items = d.get("items") or []
+            self._normalize_items(items)
+            out.extend(items)
+        return out
+
     def fetch_catalog(self) -> dict:
-        """拉全量作品 + 元数据（avatars/updated_at 取首包）。"""
+        """拉全量作品 + 元数据（含下载链接）。
+
+        优先走站点前端同款 ``POST /api/items/query``（metadata=true），
+        老站点不支持时回退 ``GET /api/items``，避免升级期间整批同步失败。
+        """
+        try:
+            return self._fetch_catalog_query()
+        except LtxRateLimitedError:
+            # 限流时回退 legacy 只会再挨一轮 429，白白拖长请求
+            raise
+        except LtxRemoteError as e:
+            logger.warning("[ltx] /api/items/query 不可用，回退旧 GET /api/items: %s", e)
+            return self._fetch_catalog_legacy()
+
+    def _fetch_catalog_query(self) -> dict:
+        def body(offset: int) -> dict:
+            return {"metadata": True, "offset": offset, "limit": QUERY_LIMIT, "status": "all"}
+
+        first = self._post_json(QUERY_PATH, body(0))
+        if not isinstance(first.get("items"), list):
+            raise LtxRemoteError("LTX /api/items/query 返回缺少 items 数组")
+        if first.get("metadataIncluded") is False:
+            logger.warning("[ltx] /api/items/query 返回 metadataIncluded=False，下载链接可能仍为空")
+        items: list = []
+        seen: set = set()
+        total = int(first.get("total") or 0)
+        offset = 0
+        pages = 0
+        page = first
+        while True:
+            batch = page.get("items") or []
+            if not batch:
+                break
+            for it in batch:
+                code = it.get("code")
+                if code and code in seen:
+                    continue
+                if code:
+                    seen.add(code)
+                items.append(it)
+            offset += len(batch)
+            pages += 1
+            if total and offset >= total:
+                break
+            if pages >= MAX_PAGES:
+                logger.warning("[ltx] 分页达到上限 %d，停止（已取 %d / 共 %s）", MAX_PAGES, offset, total)
+                break
+            page = self._post_json(QUERY_PATH, body(offset))
+        n_link, n_res, n_sub = self._normalize_items(items)
+        logger.info(
+            "[ltx] query 抓取 %d 部（total=%s, %d 页）：带链接 %d、多资源 %d、字幕 %d",
+            len(items), total, pages, n_link, n_res, n_sub,
+        )
+        return {
+            "items": items,
+            "updated_at": first.get("updated_at"),
+            "avatars": first.get("avatars") or {},
+            # 站点顶层题材的中/英/日三语映射：{id: [zh, en, ja]}
+            "genres": first.get("genres") or {},
+            "total": total or len(items),
+        }
+
+    def _fetch_catalog_legacy(self) -> dict:
+        """旧版 GET /api/items 分页（仅在新 query 接口不可用时回退）。"""
         meta = self._get_json(ITEMS_PATH)  # 无参数 → 含完整元数据（avatars/actors/genres）
         if not isinstance(meta.get("items"), list):
             raise LtxRemoteError("LTX 返回缺少 items 数组")
@@ -344,26 +561,15 @@ class LtxClient:
             if pages >= MAX_PAGES:
                 logger.warning("[ltx] 分页达到上限 %d，停止（已取 %d / 共 %s）", MAX_PAGES, offset, total)
                 break
-        # 2026-12-02 站点改版：每条除主 link 外还带 resources（2~5 个版本，
-        # 含 link/type/size/added_at）、title_zh、genres、director、size 等。
-        # item 字典整体透传，上层 ltx_archive 按需落列；这里只做 links 兼容归一化，
-        # 保证旧链路（复制主链接/字幕标记）读到的仍是「主链接」而非全部资源。
-        for it in items:
-            if isinstance(it.get("links"), list):
-                continue
-            link = it.get("link")
-            if isinstance(link, list):
-                it["links"] = [str(x).strip() for x in link if str(x or "").strip()]
-            elif isinstance(link, str) and link.strip():
-                it["links"] = [link.strip()]
-            else:
-                it["links"] = []
+        n_link, n_res, n_sub = self._normalize_items(items)
+        logger.info(
+            "[ltx] GET 抓取 %d 部（total=%s, %d 页）：带链接 %d、多资源 %d、字幕 %d",
+            len(items), total, pages, n_link, n_res, n_sub,
+        )
         return {
             "items": items,
             "updated_at": meta.get("updated_at"),
             "avatars": meta.get("avatars") or {},
-            # 站点顶层 223 个题材的中/英/日三语映射：{id: [zh, en, ja]}，
-            # 用于把 item.genres 的 ['c5=18',...] 翻成中文标签（本地 upsert 时用）。
             "genres": meta.get("genres") or {},
             "total": total or len(items),
         }

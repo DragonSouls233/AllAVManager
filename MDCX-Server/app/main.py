@@ -613,6 +613,41 @@ async def _lifespan_impl(app: FastAPI):
     except Exception as e:
         logger.warning(f"自动整理定时任务启动失败: {e}")
 
+    # 启动 LTX 下载链接每日自动领取（2026-12-29 源站改版：真实链接须按需 claim，
+    # 每日限额 120 条、00:00 重置；额度用尽时 claim_links_auto 直接跳过不请求源站）
+    try:
+        from apscheduler.triggers.cron import CronTrigger
+        from app.services.ltx_auto_claim import claim_links_auto
+        from app.utils.scheduler_factory import make_scheduler
+
+        _ltx_claim_scheduler = make_scheduler()
+
+        async def _ltx_auto_claim_job():
+            try:
+                res = await asyncio.to_thread(claim_links_auto, 120)
+                if res.get("count"):
+                    logger.info("LTX 自动领取完成：%s 条，额度 %s",
+                                res["count"], res.get("quota"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LTX 自动领取异常: %s", exc)
+
+        _ltx_claim_scheduler.add_job(
+            _ltx_auto_claim_job,
+            trigger=CronTrigger(hour=0, minute=10),
+            id="ltx_auto_claim_daily",
+            replace_existing=True,
+        )
+        _ltx_claim_scheduler.start()
+
+        async def _ltx_auto_claim_startup():
+            await asyncio.sleep(30)
+            await _ltx_auto_claim_job()
+
+        asyncio.create_task(_ltx_auto_claim_startup())
+        logger.info("LTX 每日自动领取链接任务已启动（每天 00:10，启动时补领一次）")
+    except Exception as e:
+        logger.warning(f"LTX 自动领取任务启动失败: {e}")
+
     # 启动配置监视器：GUI 工具修改 media_dirs 后自动重新扫描（无需重启服务端）
     try:
         asyncio.create_task(_watch_config_and_rescan(poll_interval=5))

@@ -3814,7 +3814,7 @@ def _fetch_ltx_catalog_sync(
     """
     import time as _time
 
-    from app.services.ltx_remote import LtxAuthError, LtxClient
+    from app.services.ltx_remote import LtxAuthError, LtxClient, LtxRateLimitedError
     from app.services.proxy_manager import get_effective_proxy_url
 
     attempts = max(1, int(attempts or 1))
@@ -3845,7 +3845,7 @@ def _fetch_ltx_catalog_sync(
                                type(e).__name__, str(e)[:160])
                 data["lists"] = []
             return data
-        except LtxAuthError:
+        except (LtxAuthError, LtxRateLimitedError):
             raise
         except Exception as e:  # noqa: BLE001
             last_err = "%s: %s" % (type(e).__name__, str(e)[:180])
@@ -3861,10 +3861,23 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
     「上次同步 时间 / 失败原因」，不再用 ``MAX(fetched_at)`` 冒充。
     2026-11-12 抽出：凭证自助保存后可选「立即同步」，复用同一条链路。
     """
-    from app.services import ltx_archive
+    import time as _time
 
+    from app.services import ltx_archive
+    from app.services.ltx_remote import LtxAuthError, LtxRateLimitedError
+
+    global _ltx_rate_limit_until
     try:
         data = _fetch_ltx_catalog_sync(attempts)
+    except LtxRateLimitedError as e:
+        err = str(e)[:200]
+        _ltx_rate_limit_until = _time.time() + 90
+        ltx_archive.record_sync_result(False, 429, None, None, attempts, err)
+        raise RuntimeError("HTTP 429 %s" % err)
+    except LtxAuthError as e:
+        err = str(e)[:200]
+        ltx_archive.record_sync_result(False, 403, None, None, attempts, err)
+        raise RuntimeError(err)
     except Exception as e:  # noqa: BLE001
         err = str(e)[:200]
         ltx_archive.record_sync_result(False, None, None, None, attempts, err)
@@ -3891,13 +3904,29 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
     #    只在「LTX 补全」页展示（ltx.db.ltx_items.subtitle_url）。
     #    存量脏标记用 POST /jav/ltx/subtitle-rescan 按本地文件重算。
     subtitles_marked = 0
+    # 2026-12-29：源站降级响应仍可能 HTTP 200，单看 count 会误判成功；
+    # 记录本次实际带回下载链接的条数，供前端/运维识别「空链接同步」。
+    with_links = sum(1 for it in (data.get("items") or []) if it.get("links"))
     st = ltx_archive.record_sync_result(
-        True, 200, n, len(data.get("items") or []), attempts, ""
+        True, 200, n, len(data.get("items") or []), attempts, "",
+        with_links=with_links,
     )
+    # 2026-12-29 源站改版：目录不再返回 link，只给 resources；真实链接须按需 claim。
+    # 快照落库后顺手把当日剩余额度领满，用户点一次「更新快照」即可同时补齐链接；
+    # 额度已用尽时 claim_links_auto 直接跳过，不影响快照成功。
+    claimed = {"ok": True, "count": 0, "skipped": "quota_exhausted"}
+    try:
+        from app.services.ltx_auto_claim import claim_links_auto
+        claimed = claim_links_auto(limit=120)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[ltx] 同步后自动领取链接失败（不影响快照）: %s: %s",
+                       type(e).__name__, str(e)[:160])
     meta = ltx_archive.snapshot_meta()
     return {
         "ok": True,
         "count": n,
+        "with_links": with_links,
+        "claimed": claimed,
         "saved_at": meta.get("saved_at"),
         "synced_at": st.get("at"),
         "covers_started": started,
@@ -3908,6 +3937,8 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
 
 
 _ltx_refresh_lock = None
+# 源站 429 限流后的本地冷却截止时间戳（time.time()），避免连点刷新堆积请求
+_ltx_rate_limit_until = 0.0
 
 
 def _ltx_lock():
@@ -3929,6 +3960,15 @@ async def refresh_ltx_snapshot(
 ):
     """抓取线上 LTX 库 → 写入 SQLite（增量 upsert + 头像映射）→ 后台下载封面/头像。"""
     import asyncio as _asyncio
+    import time as _time
+
+    global _ltx_rate_limit_until
+    left = _ltx_rate_limit_until - _time.time()
+    if left > 0:
+        raise HTTPException(
+            status_code=429,
+            detail="LTX 源站限流冷却中，请 %d 秒后再更新快照" % (int(left) + 1),
+        )
 
     lock = _ltx_lock()
     try:
@@ -3938,7 +3978,10 @@ async def refresh_ltx_snapshot(
     try:
         return await _asyncio.to_thread(_do_ltx_refresh, attempts)
     except RuntimeError as e:
-        raise HTTPException(status_code=502, detail="抓取失败: %s" % str(e))
+        msg = str(e)
+        if "429" in msg or "限流" in msg:
+            raise HTTPException(status_code=429, detail="LTX 源站限流，请稍后再试：%s" % msg)
+        raise HTTPException(status_code=502, detail="抓取失败: %s" % msg)
     finally:
         lock.release()
 
@@ -3953,6 +3996,58 @@ async def get_ltx_snapshot_status():
     from app.services import ltx_archive
 
     return ltx_archive.snapshot_meta()
+
+
+@router.get("/ltx/claim-status")
+async def get_ltx_claim_status():
+    """最近一次按需领取链接的结果与当日额度（不请求源站）。"""
+    from app.services import ltx_archive
+
+    return ltx_archive.read_claim_status()
+
+
+@router.post("/ltx/claim-links")
+async def claim_ltx_links(request: Request):
+    """按需领取 LTX 下载链接（2026-12-29 源站改版后真实链接须 claim）。
+
+    body: ``{"items": [{"code": "...", "resourceId": "..."}], "limit": 60}``
+    不传 items 时自动从本地缺失且有 resources 的作品中取 limit 条领取。
+    领取结果写回 ``ltx.db``，额度耗尽返回 429 并附 ``quota``。
+    """
+    import asyncio as _asyncio
+
+    from app.services import ltx_archive
+    from app.services.ltx_auto_claim import claim_links_auto
+    from app.services.ltx_remote import LtxAuthError, LtxQuotaError
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    items = body.get("items")
+    items = items if isinstance(items, list) and items else None
+    try:
+        limit = max(1, min(int(body.get("limit") or 60), 120))
+    except (TypeError, ValueError):
+        limit = 60
+
+    try:
+        res = await _asyncio.to_thread(
+            claim_links_auto, items, limit, strict=True,
+        )
+    except LtxQuotaError as e:
+        raise HTTPException(status_code=429, detail={"message": str(e), "quota": e.quota})
+    except LtxAuthError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail="领取失败: %s" % str(e)[:200])
+    return {
+        "ok": True,
+        "count": res.get("count", 0),
+        "requested": res.get("requested", 0),
+        "quota": res.get("quota") or ltx_archive.read_claim_status().get("quota", {}),
+    }
 
 
 @router.get("/ltx-snapshot/credential")
@@ -3999,9 +4094,10 @@ async def set_ltx_credential(request: Request):
         try:
             res = await _asyncio.to_thread(_do_ltx_refresh, 1)
             out["refresh"] = {
-                "ok": True, "count": res.get("count"), "saved_at": res.get("saved_at")
+                "ok": True, "count": res.get("count"),
+                "with_links": res.get("with_links"), "saved_at": res.get("saved_at"),
             }
-            out["verify"] = {"ok": True}
+            out["verify"] = {"ok": True, "with_links": res.get("with_links")}
         except Exception as e:  # noqa: BLE001
             detail = str(e)[:200]
             out["refresh"] = {"ok": False, "detail": detail}
@@ -4009,7 +4105,11 @@ async def set_ltx_credential(request: Request):
     elif body.get("verify", True):
         try:
             data = await _asyncio.to_thread(_fetch_ltx_catalog_sync, 1)
-            out["verify"] = {"ok": True, "items": len(data.get("items") or [])}
+            items = data.get("items") or []
+            out["verify"] = {
+                "ok": True, "items": len(items),
+                "with_links": sum(1 for it in items if it.get("links")),
+            }
         except Exception as e:  # noqa: BLE001
             out["verify"] = {"ok": False, "detail": str(e)[:200]}
     return out
