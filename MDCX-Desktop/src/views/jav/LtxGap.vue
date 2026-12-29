@@ -9,6 +9,14 @@
           <b class="warn">新演员 {{ newActorTotal }}</b>
           <span v-if="savedAt"> · 数据 {{ savedAt }}</span>
           <span v-if="syncHint" class="sync" :class="syncBad ? 'bad' : 'ok'"> · {{ syncHint }}</span>
+          <span v-if="claimQuotaHint" class="claim-hint"> · {{ claimQuotaHint }}</span>
+          <!-- 2026-12-29：源站降级响应仍可能 200 成功，但链接字段全空；
+               单看同步状态会误判正常，这里按「带链接占比」直接告警。 -->
+          <el-tag
+            v-if="linksBad"
+            type="danger" size="small" effect="dark" class="cred-tag"
+            @click="openCredential"
+          >下载资源异常（{{ withResources }}/{{ onlineTotal }}）· 点此更新凭证并同步</el-tag>
         </div>
       </div>
       <div class="hdr-r">
@@ -26,6 +34,12 @@
         <el-button :type="credNeedsRenew ? 'warning' : 'default'" plain @click="openCredential">
           凭证设置
         </el-button>
+        <!-- 2026-12-29 源站改版：真实下载链接须按需领取（每日限额） -->
+        <el-button
+          :type="claimRemain > 0 ? 'success' : 'default'" plain
+          :loading="claiming" :disabled="!claimRemain"
+          @click="claimLinks()"
+        >领取链接（{{ claimRemain }}/{{ claimLimit }}）</el-button>
         <el-button type="primary" :loading="loading" @click="updateSnapshot">更新快照</el-button>
       </div>
     </header>
@@ -132,7 +146,13 @@
                 <div class="acts">
                   <span class="kind" :class="kind(it)">{{ kindLabel(it) }}</span>
                   <span class="grow" />
-                  <el-button v-if="it.links.length" text size="small" type="primary" @click="copyText(it.links.join('\n'))">复制链接</el-button>
+                  <el-button v-if="(it.links || []).length" text size="small" type="primary" @click="copyText(it.links.join('\n'))">复制链接</el-button>
+                  <el-button
+                    v-else-if="(it.resources || []).length && !it.owned"
+                    text size="small" type="success" :loading="claiming"
+                    :disabled="!claimRemain" :title="claimQuotaHint || '领取该作品真实下载链接'"
+                    @click="claimLinks([{ code: it.code, resourceId: it.resources[0].id }])"
+                  >{{ claimRemain ? '领取链接' : '额度已用完' }}</el-button>
                   <el-button v-if="it.jav_id" text size="small" @click="openLocal(it.jav_id)">打开本地</el-button>
                 </div>
               </div>
@@ -166,7 +186,7 @@
         </p>
         <ol>
           <li>在浏览器打开 <b>https://ltxlib.dpdns.org/</b> 并通过验证，能看到影片列表；</li>
-          <li>按 <b>F12</b> → <b>Network</b> → 刷新 → 点 <code>/api/items</code> 请求；</li>
+          <li>按 <b>F12</b> → <b>Network</b> → 刷新 → 点 <code>POST /api/items/query</code> 请求（2026-12-29 源站改版后，下载链接只在这个接口里返回）；</li>
           <li>在 <b>Request Headers</b> 的 <code>Cookie:</code> 行里取 <code>ltx_pass</code>、<code>ltx_u</code> 两项。既可以把 <b>整行 Cookie 直接粘进第一个框</b>（自动识别，其余项自动忽略），也可以把值分别填到对应框里。</li>
         </ol>
         <p class="cred-warn">
@@ -256,18 +276,36 @@
         </div>
       </div>
 
-      <div v-if="detailItem && (detailItem.resources || []).length" class="dt-section">
-        <div class="dt-sec-title">下载资源（{{ detailItem.resources.length }}）</div>
-        <div v-for="(r, idx) in detailItem.resources" :key="idx" class="dt-res">
+      <div v-if="detailItem" class="dt-section">
+        <div class="dt-sec-title">
+          下载资源<span v-if="(detailItem.resources || []).length">（{{ detailItem.resources.length }}）</span>
+          <span v-else class="muted">（源站暂未提供，可更新凭证后重新同步）</span>
+        </div>
+        <div v-for="(r, idx) in detailItem.resources || []" :key="idx" class="dt-res">
           <span class="res-type" :class="r.type">{{ r.type === 'magnet' ? '磁力' : (r.type || 'link') }}</span>
+          <span v-if="r.name" class="res-name" :title="r.name">{{ r.name }}</span>
           <span class="res-size">{{ fmtSize(r.size) }}</span>
+          <span v-if="r.added_at" class="res-date">{{ fmtAdded(r.added_at) }}</span>
           <span class="res-file" :title="r.link">{{ shortLink(r.link) }}</span>
-          <el-button text size="small" @click="copyText(r.link)">复制</el-button>
-          <el-button text size="small" type="primary" :loading="busyLink === r.link" @click="submit115(r, detailItem)">115 离线</el-button>
           <el-button
-            v-if="r.type === 'magnet'" text size="small" :loading="busyLink === r.link"
-            @click="submitDownloader(r, detailItem)"
-          >下载器</el-button>
+            v-if="!r.link" text size="small" type="success" :loading="claiming"
+            :disabled="!claimRemain" :title="claimQuotaHint || '领取该资源真实下载链接'"
+            @click="claimLinks([{ code: detailItem.code, resourceId: r.id }])"
+          >{{ claimRemain ? '领取' : '额度已用完' }}</el-button>
+          <template v-else>
+            <el-button text size="small" @click="copyText(r.link)">复制</el-button>
+            <el-button text size="small" type="primary" :loading="busyLink === r.link" @click="submit115(r, detailItem)">115 离线</el-button>
+            <el-button
+              v-if="r.type === 'magnet'" text size="small" :loading="busyLink === r.link"
+              @click="submitDownloader(r, detailItem)"
+            >下载器</el-button>
+          </template>
+        </div>
+        <!-- 旧快照只有主 links、无 resources 时，详情弹窗仍可复制主链接 -->
+        <div v-if="!(detailItem.resources || []).length && (detailItem.links || []).length" class="dt-res">
+          <span class="res-type">主链接</span>
+          <span class="res-file" :title="detailItem.links[0]">{{ shortLink(detailItem.links[0]) }}</span>
+          <el-button text size="small" type="primary" @click="copyText(detailItem.links[0])">复制</el-button>
         </div>
       </div>
       <template #footer><el-button @click="detailVisible = false">关闭</el-button></template>
@@ -318,6 +356,7 @@ import { Search } from '@element-plus/icons-vue'
 import {
   getLtxLibrary, getLtxActor, refreshLtxSnapshot,
   getLtxCredential, saveLtxCredential,
+  getLtxClaimStatus, claimLtxLinks,
   getLtxPlaylists, createLtxPlaylist, deleteLtxPlaylist, getLtxPlaylistItems,
   addLtxPlaylistItem, removeLtxPlaylistItem,
 } from '@/api/jav'
@@ -371,6 +410,18 @@ const credSaving = ref(false)
 const credResult = ref(null)
 const credRefreshAfterSave = ref(true)
 
+// 2026-12-29 源站按需领取下载链接（每日限额）
+const claimStatus = ref({})
+const claiming = ref(false)
+const claimQuota = computed(() => claimStatus.value?.quota || {})
+const claimRemain = computed(() => Number(claimQuota.value.remaining ?? 0))
+const claimLimit = computed(() => Number(claimQuota.value.limit ?? 0))
+const claimQuotaHint = computed(() => {
+  const q = claimQuota.value
+  if (!q || !q.limit || Number(q.remaining) > 0) return ''
+  return `今日领取额度已用完（${q.used}/${q.limit}），次日 00:10 自动领取`
+})
+
 /**
  * 同步状态文案。
  *
@@ -394,6 +445,18 @@ const syncHint = computed(() => {
   return `上次同步失败 ${fmtTime(s.last_try_at)}（${why}${ago}）`
 })
 
+// 2026-12-29：源站目录接口不再返回 link，只给 resources（真实链接按需 claim）。
+// 实测全库约 5% 的作品有资源（长尾影片源站本身无资源），故 <2% 才判定同步降级。
+const withResources = computed(() => {
+  const s = syncStatus.value
+  const n = s && s.with_resources
+  return typeof n === 'number' ? n : null
+})
+const linksBad = computed(() => {
+  const n = withResources.value
+  return n !== null && onlineTotal.value > 0 && n / onlineTotal.value < 0.02
+})
+
 function fmtTime(v) {
   // "2026-11-10T14:52:18" → "11-10 14:52"
   const m = String(v || '').match(/^\d{4}-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/)
@@ -412,6 +475,13 @@ function fmtSize(b) {
 function shortLink(link) {
   const s = String(link || '')
   return s.length > 42 ? s.slice(0, 22) + '…' + s.slice(-16) : s
+}
+
+// 源站 resources[].added_at 可能是毫秒时间戳字符串或 ISO 日期
+function fmtAdded(v) {
+  const n = Number(v)
+  if (Number.isFinite(n) && n > 1e12) return new Date(n).toISOString().slice(0, 10)
+  return String(v || '').slice(0, 10)
 }
 
 // ---------------- 详情弹窗 / 字幕 / 下载 ----------------
@@ -564,12 +634,12 @@ const credResultText = computed(() => {
   if (!r) return ''
   if (r.refresh) {
     return r.refresh.ok
-      ? `凭证有效，已完成同步：${r.refresh.count} 部（${r.refresh.saved_at || ''}）`
+      ? `凭证有效，已完成同步：${r.refresh.count} 部（带链接 ${r.refresh.with_links ?? '?'}，${r.refresh.saved_at || ''}）`
       : `凭证已保存，但同步失败：${r.refresh.detail || '未知原因'}`
   }
   if (r.verify) {
     return r.verify.ok
-      ? `凭证有效，成功读取 ${r.verify.items} 部片单；已保存，后续同步自动生效`
+      ? `凭证有效，成功读取 ${r.verify.items} 部片单（带链接 ${r.verify.with_links ?? '?'}）；已保存，后续同步自动生效`
       : `凭证已保存，但验证失败：${r.verify.detail || '未知原因'}`
   }
   return '凭证已保存，后续同步自动生效'
@@ -668,13 +738,21 @@ async function updateSnapshot() {
   err.value = ''
   try {
     const res = await refreshLtxSnapshot()
+    if (res && res.ok === false) {
+      ElMessage.warning(res.message || '已有刷新任务在执行，请稍后再试')
+      return
+    }
+    claimStatus.value = (await getLtxClaimStatus().catch(() => ({}))) || {}
     applyLibrary(await getLtxLibrary())
     await loadActor(current.value)
-    ElMessage.success('已更新快照：' + (res.count != null ? res.count + ' 部' : 'OK') + '，封面/头像后台更新中')
+    const claimed = res.claimed && res.claimed.count
+      ? `，自动领取 ${res.claimed.count} 条链接`
+      : (claimQuotaHint.value ? '，' + claimQuotaHint.value : '')
+    ElMessage.success('已更新快照：' + (res.count != null ? res.count + ' 部' : 'OK') + claimed + '，封面/头像后台更新中')
   } catch (e) {
-    // 502 的 detail 里带真实原因（429 限流 / 代理不通），直接透出来比笼统提示有用
+    // 429 源站限流 / 502 的 detail 里带真实原因，直接透出来比笼统超时有用
     const detail = (e && e.response && e.response.data && e.response.data.detail) || e.message || e
-    err.value = '更新失败：' + detail
+    err.value = (e && e.response && e.response.status === 429 ? '源站限流：' : '更新失败：') + detail
     // 失败也要刷新状态条，别让页头继续显示旧的成功时间
     try {
       applyLibrary(await getLtxLibrary())
@@ -798,7 +876,42 @@ function openLocal(id) {
   if (id) router.push(`/jav/movies/${id}`)
 }
 
-onMounted(loadLibrary)
+async function claimLinks(items = []) {
+  claiming.value = true
+  try {
+    const body = items.length
+      ? { items }
+      : { limit: Math.min(60, claimRemain.value || 60) }
+    const res = await claimLtxLinks(body)
+    claimStatus.value = (await getLtxClaimStatus()) || {}
+    if (res.count) {
+      ElMessage.success(
+        `已领取 ${res.count} 条下载链接（今日剩余 ${claimRemain.value}/${claimLimit.value}）`
+      )
+      await loadActor(current.value)
+      applyLibrary(await getLtxLibrary())
+      if (detailVisible.value && detailItem.value) {
+        const fresh = currentItems.value.find((x) => x.code === detailItem.value.code)
+        if (fresh) detailItem.value = fresh
+      }
+    } else {
+      ElMessage.info('没有可领取的新链接，或今日额度已用完')
+    }
+  } catch (e) {
+    const detail = (e && e.response && e.response.data && e.response.data.detail) || e.message || e
+    ElMessage.error(
+      '领取失败：' + (typeof detail === 'object' ? (detail.message || JSON.stringify(detail)) : detail)
+    )
+    try { claimStatus.value = (await getLtxClaimStatus()) || {} } catch (_) { /* ignore */ }
+  } finally {
+    claiming.value = false
+  }
+}
+
+onMounted(() => {
+  loadLibrary()
+  getLtxClaimStatus().then((s) => { claimStatus.value = s || {} }).catch(() => {})
+})
 </script>
 
 <style scoped>
@@ -844,6 +957,9 @@ onMounted(loadLibrary)
 .hdr .sub .sync.bad {
   color: var(--el-color-danger);
   font-weight: 500;
+}
+.hdr .sub .claim-hint {
+  color: var(--el-color-warning);
 }
 .hdr-r {
   display: flex;
@@ -1305,6 +1421,11 @@ onMounted(loadLibrary)
   border-bottom: 1px solid var(--el-border-color-lighter); font-size: 12px;
 }
 .ltx-detail .dt-res .res-type { flex: none; min-width: 40px; color: var(--el-color-primary); }
+.ltx-detail .dt-res .res-name {
+  flex: none; max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--el-text-color-primary); font-weight: 500;
+}
+.ltx-detail .dt-res .res-date { flex: none; color: var(--el-text-color-secondary); }
 .ltx-detail .dt-res .res-size { flex: none; min-width: 54px; color: var(--el-text-color-secondary); }
 .ltx-detail .dt-res .res-file {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;

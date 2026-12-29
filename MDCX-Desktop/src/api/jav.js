@@ -47,7 +47,7 @@ export const removeLtxPlaylistItem = (id, code) =>
  *  实测服务端一次完整刷新约 40s（拉 2.5MB + upsert 近 3000 行 + 头像映射），
  *  默认 60s 太紧，一旦超时前端拿不到结果就不会刷新列表，页面会停留在旧数据。 */
 export async function refreshLtxSnapshot() {
-  return api.post('/jav/ltx-snapshot/refresh', null, { timeout: 240000 })
+  return api.post('/jav/ltx-snapshot/refresh', null, { timeout: 180000 })
 }
 
 /** 同步状态：上次尝试/上次成功/距上次成功多久/失败原因（无数据也返回 200）。 */
@@ -65,6 +65,11 @@ export async function getLtxCredential() {
 export async function saveLtxCredential(data) {
   return api.post('/jav/ltx-snapshot/credential', data, { timeout: 240000 })
 }
+
+/** 2026-12-29 源站改版：真实下载链接须按需领取（每日限额）。 */
+export const getLtxClaimStatus = () => api.get('/jav/ltx/claim-status')
+export const claimLtxLinks = (data = {}) =>
+  api.post('/jav/ltx/claim-links', data, { timeout: 180000 })
 
 export async function getJavMovie(id) {
   return api.get(`/jav/movies/${id}`)
