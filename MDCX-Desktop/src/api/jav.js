@@ -66,10 +66,28 @@ export async function saveLtxCredential(data) {
   return api.post('/jav/ltx-snapshot/credential', data, { timeout: 240000 })
 }
 
+/** LTX 账号密码（自动登录自动化）：查询/保存/立即登录/清除，均不回显密码。 */
+export async function getLtxAccount() {
+  return api.get('/jav/ltx-snapshot/account')
+}
+export async function saveLtxAccount(data) {
+  return api.post('/jav/ltx-snapshot/account', data, { timeout: 120000 })
+}
+export async function loginLtxAccount(data = {}) {
+  return api.post('/jav/ltx-snapshot/account/login', data, { timeout: 120000 })
+}
+export async function deleteLtxAccount() {
+  return api.delete('/jav/ltx-snapshot/account')
+}
+
 /** 2026-12-29 源站改版：真实下载链接须按需领取（每日限额）。 */
 export const getLtxClaimStatus = () => api.get('/jav/ltx/claim-status')
 export const claimLtxLinks = (data = {}) =>
   api.post('/jav/ltx/claim-links', data, { timeout: 180000 })
+export const checkinLtxNow = () =>
+  api.post('/jav/ltx-snapshot/checkin', null, { timeout: 120000 })
+export const triggerLtxJavdbFill = (limit = 40) =>
+  api.post('/jav/ltx-javdb-fill', { limit }, { timeout: 30000 })
 
 export async function getJavMovie(id) {
   return api.get(`/jav/movies/${id}`)

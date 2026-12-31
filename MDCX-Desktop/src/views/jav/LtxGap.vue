@@ -9,6 +9,7 @@
           <b class="warn">新演员 {{ newActorTotal }}</b>
           <span v-if="savedAt"> · 数据 {{ savedAt }}</span>
           <span v-if="syncHint" class="sync" :class="syncBad ? 'bad' : 'ok'"> · {{ syncHint }}</span>
+          <span v-if="progressHint" class="progress-hint"> · {{ progressHint }}</span>
           <span v-if="claimQuotaHint" class="claim-hint"> · {{ claimQuotaHint }}</span>
           <!-- 2026-12-29：源站降级响应仍可能 200 成功，但链接字段全空；
                单看同步状态会误判正常，这里按「带链接占比」直接告警。 -->
@@ -43,6 +44,38 @@
         <el-button type="primary" :loading="loading" @click="updateSnapshot">更新快照</el-button>
       </div>
     </header>
+
+    <!-- 自动化常驻状态栏：分批进度 / 签到与贡献值 / 账号身份 / 今日额度 / 自动任务计划 -->
+    <div class="auto-bar">
+      <div class="ab-row">
+        <div v-if="progressHint" class="ab-progress">
+          <span class="ab-label">快照进度</span>
+          <el-progress :percentage="progressPct" :stroke-width="10" style="width: 220px" />
+          <span class="ab-text">{{ progressHint }}</span>
+        </div>
+        <el-tag size="small" :type="checkinTagType" effect="light">{{ checkinTagText }}</el-tag>
+        <el-button size="small" plain :loading="checkingIn" @click="doCheckinNow">立即签到</el-button>
+        <el-tag
+          size="small" effect="light"
+          :type="accountStateInfo && accountStateInfo.authenticated ? 'success' : 'warning'"
+          class="ab-click"
+          title="当前凭证在源站的身份（游客身份表示缺 ltx_u，每日额度只有 60 且账号签到不累积）"
+          @click="openCredential"
+        >{{ accountTagText }}</el-tag>
+        <el-tag size="small" type="info" effect="plain">{{ quotaTagText }}</el-tag>
+        <el-tag
+          size="small" effect="light"
+          :type="javdbFillTagType"
+          :title="'JAVDB 里带 LTX 标记的破解磁力写进 LTX 库。为保护账号已改为手动慢速（2.5s/部），遇封禁/限流自动熔断，不占 LTX 源站领取额度'"
+        >{{ javdbFillTagText }}</el-tag>
+        <el-button size="small" type="success" plain :loading="javdbFilling" :disabled="javdbFillRunning || javdbBanActive" @click="doJavdbFillNow">
+          {{ javdbFillRunning ? 'JAVDB 补链中…' : (javdbBanActive ? 'JAVDB 冷却中' : 'JAVDB 慢速补链') }}
+        </el-button>
+        <el-button size="small" text type="primary" :loading="statusLoading" @click="refreshAutoStatus">刷新状态</el-button>
+      </div>
+      <div class="ab-jobs">自动任务：{{ autoJobsText }}</div>
+      <div class="ab-jobs ab-prio">{{ claimPriorityHint }}；LTX 源站领取与 JAVDB 补链共用这一优先级</div>
+    </div>
 
     <el-alert v-if="err" :title="err" type="error" :closable="false" show-icon class="err" />
 
@@ -219,6 +252,44 @@
       <div v-if="credResult" class="cred-result" :class="credResultOk ? 'ok' : 'bad'">
         {{ credResultText }}
       </div>
+
+      <!-- 账号密码自动登录（重点项目自动化） -->
+      <el-divider class="acct-divider">账号自动登录（自动续期）</el-divider>
+      <div class="acct-box">
+        <div class="acct-desc">
+          <p>
+            保存 LTX 账号邮箱和密码后，服务端每天 <b>00:03</b> 及 <b>6 / 12 / 18 / 23 点 50 分</b>自动体检凭证；
+            临期或过期时先尝试<b>自动登录换新凭证</b>，再执行签到、快照和领取。
+          </p>
+          <p class="acct-limit">
+            限制说明：若 ltx_pass 被源站<b>提前作废</b>，登录接口同样被站点验证拦截，此时仍需按上方步骤粘贴一次新 Cookie。
+            <template v-if="acctInfo && acctInfo.configured">
+              当前已配置：<b>{{ acctInfo.email }}</b>。
+            </template>
+            <template v-else>当前尚未配置账号密码。</template>
+          </p>
+          <p v-if="acctInfo && acctInfo.last_login_at" class="acct-last">
+            上次登录：{{ acctInfo.last_login_at }} · {{ acctInfo.last_login_ok ? '成功' : ('失败：' + (acctInfo.last_error || '')) }}
+          </p>
+        </div>
+        <div class="acct-fields">
+          <el-input v-model="acctEmail" clearable placeholder="LTX 账号邮箱，例如 name@example.com" />
+          <el-input
+            v-model="acctPassword" type="password" show-password
+            :placeholder="acctInfo && acctInfo.has_password ? '密码（留空表示不修改已保存密码）' : '密码（至少 8 位）'"
+          />
+        </div>
+        <div class="acct-btns">
+          <el-button size="small" :loading="acctSaving" @click="saveAccount(false)">保存账号</el-button>
+          <el-button size="small" type="primary" plain :loading="acctSaving" @click="saveAccount(true)">保存并登录测试</el-button>
+          <el-button
+            v-if="acctInfo && acctInfo.configured"
+            size="small" text type="danger" :loading="acctSaving" @click="removeAccount"
+          >清除账号</el-button>
+        </div>
+        <div v-if="acctResult" class="cred-result" :class="acctResultOk ? 'ok' : 'bad'">{{ acctResult }}</div>
+      </div>
+
       <template #footer>
         <el-button @click="credDialog = false">关闭</el-button>
         <el-button type="primary" :loading="credSaving" @click="saveCredential">保存并验证</el-button>
@@ -349,14 +420,15 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
 import {
   getLtxLibrary, getLtxActor, refreshLtxSnapshot,
   getLtxCredential, saveLtxCredential,
-  getLtxClaimStatus, claimLtxLinks,
+  getLtxAccount, saveLtxAccount, deleteLtxAccount,
+  getLtxClaimStatus, claimLtxLinks, getLtxSnapshotStatus, checkinLtxNow, triggerLtxJavdbFill,
   getLtxPlaylists, createLtxPlaylist, deleteLtxPlaylist, getLtxPlaylistItems,
   addLtxPlaylistItem, removeLtxPlaylistItem,
 } from '@/api/jav'
@@ -410,6 +482,14 @@ const credSaving = ref(false)
 const credResult = ref(null)
 const credRefreshAfterSave = ref(true)
 
+// LTX 账号密码自动登录
+const acctInfo = ref(null)
+const acctEmail = ref('')
+const acctPassword = ref('')
+const acctSaving = ref(false)
+const acctResult = ref('')
+const acctResultOk = ref(true)
+
 // 2026-12-29 源站按需领取下载链接（每日限额）
 const claimStatus = ref({})
 const claiming = ref(false)
@@ -421,6 +501,138 @@ const claimQuotaHint = computed(() => {
   if (!q || !q.limit || Number(q.remaining) > 0) return ''
   return `今日领取额度已用完（${q.used}/${q.limit}），次日 00:10 自动领取`
 })
+
+// 2026-12-29 分批快照：后台按每批 10 页推进，页头显示当前进度
+const progressHint = computed(() => {
+  const p = syncStatus.value && syncStatus.value.progress
+  if (!p || p.done) return ''
+  const total = Number(p.total) || 0
+  const next = Number(p.next_offset) || 0
+  const pct = total ? Math.min(100, Math.round((next / total) * 100)) : 0
+  const label = p.mode === 'full' ? '分批快照' : '增量快照（只抓新增）'
+  const nc = p.new_codes != null ? `，本轮新增 ${p.new_codes} 部` : ''
+  return `${label} 已抓 ${next}/${total}（${pct}%）${nc}，已自动推进`
+})
+
+// 自动化常驻状态栏计算属性
+const checkingIn = ref(false)
+const statusLoading = ref(false)
+const progressPct = computed(() => {
+  const p = syncStatus.value && syncStatus.value.progress
+  if (!p) return 0
+  const total = Number(p.total) || 0
+  const next = Number(p.next_offset) || 0
+  return total ? Math.min(100, Math.round((next / total) * 100)) : 0
+})
+const checkinInfo = computed(() => (syncStatus.value && syncStatus.value.checkin) || null)
+const accountStateInfo = computed(() => (syncStatus.value && syncStatus.value.account_state) || null)
+const claimQuotaInfo = computed(() =>
+  (syncStatus.value && syncStatus.value.claim_quota && syncStatus.value.claim_quota.limit != null)
+    ? syncStatus.value.claim_quota
+    : (claimQuota.value || {})
+)
+const autoJobsText = computed(() => {
+  const list = (syncStatus.value && syncStatus.value.auto_jobs) || []
+  if (list.length) return list.join('；')
+  return '每天 00:03 自动签到；00:06 目录检查；00:10 自动领取；每 30s 分批续跑；6/12/18/23 点 50 分凭证体检'
+})
+const claimPriorityHint = computed(() => {
+  return (syncStatus.value && syncStatus.value.claim_priority_hint) ||
+    '优先级：本地拥有率高、缺口小的演员优先（如 105/109 > 99/109 > 69/96）'
+})
+const javdbFilling = ref(false)
+const javdbFillInfo = computed(() => (syncStatus.value && syncStatus.value.javdb_fill) || null)
+const javdbFillRunning = computed(() => !!(javdbFillInfo.value && javdbFillInfo.value.running))
+const javdbBanInfo = computed(() => (javdbFillInfo.value && javdbFillInfo.value.javdb_ban) || null)
+const javdbBanActive = computed(() => !!(javdbBanInfo.value && javdbBanInfo.value.active))
+const javdbFillTagType = computed(() => {
+  const f = javdbFillInfo.value
+  if (!f) return 'info'
+  if (javdbBanActive.value) return 'danger'
+  if (f.running) return 'primary'
+  if (f.last_error) return 'danger'
+  if (Number(f.last_added) > 0) return 'success'
+  return 'info'
+})
+const javdbFillTagText = computed(() => {
+  const f = javdbFillInfo.value
+  if (!f) return 'JAVDB 补链：状态读取中'
+  if (javdbBanActive.value) {
+    const mins = Math.max(1, Math.ceil(Number(javdbBanInfo.value.remaining_seconds || 0) / 60))
+    const h = Math.floor(mins / 60)
+    const m = mins % 60
+    return `JAVDB 账号风控冷却中（剩 ${h ? h + ' 小时 ' : ''}${m} 分，防封号保护）`
+  }
+  if (f.running) {
+    const cur = f.current_code ? `（正在查 ${f.current_code}）` : ''
+    return `JAVDB 慢速补链中：${f.checked || 0}/${f.total || 0}，已补 ${f.added || 0} 部${cur}`
+  }
+  if (f.last_finished_at) {
+    if (f.last_error && !Number(f.last_checked)) return `JAVDB 补链暂停：${String(f.last_error).slice(0, 26)}`
+    return `JAVDB 补链：上次补入 ${f.last_added || 0} 部（累计 ${f.total_added_all || 0} 部）`
+  }
+  return 'JAVDB 补链：手动慢速模式（已暂停每日自动跑）'
+})
+const checkinTagType = computed(() => {
+  const c = checkinInfo.value
+  const a = accountStateInfo.value
+  if (c && c.ok) return 'success'
+  if (a && a.checkedInToday) return 'success'
+  if (c && c.ok === false) return 'danger'
+  return 'info'
+})
+const checkinTagText = computed(() => {
+  const a = accountStateInfo.value
+  const c = checkinInfo.value
+  const score = a?.score ?? c?.score
+  const cnt = a?.checkins ?? c?.checkins
+  const tail = [score != null ? `贡献值 ${score}` : '', cnt != null ? `累计 ${cnt} 天` : ''].filter(Boolean).join(' · ')
+  if ((c && c.ok) || (a && a.checkedInToday)) return `今日已签到${tail ? '（' + tail + '）' : ''}`
+  if (c && c.ok === false) return '签到失败：' + String(c.error || '').slice(0, 30)
+  return '今日待签到（00:03 自动执行）'
+})
+const accountTagText = computed(() => {
+  const a = accountStateInfo.value
+  if (!a) return '读取账号状态中…'
+  if (a.authenticated) return `账号 ${a.email || ''} · Lv.${a.tier ?? '?'}`
+  return '游客身份（未登录账号）'
+})
+const quotaTagText = computed(() => {
+  const q = claimQuotaInfo.value || {}
+  if (q.limit == null) return '今日额度：未知'
+  return `今日领取额度：${q.used ?? 0}/${q.limit}（剩 ${q.remaining ?? 0}）`
+})
+
+async function refreshAutoStatus() {
+  statusLoading.value = true
+  try {
+    const st = await getLtxSnapshotStatus()
+    if (st) syncStatus.value = st
+    claimStatus.value = (await getLtxClaimStatus().catch(() => ({}))) || {}
+  } catch (e) {
+    ElMessage.warning('刷新状态失败：' + ((e && e.message) || e))
+  } finally {
+    statusLoading.value = false
+  }
+}
+
+async function doCheckinNow() {
+  checkingIn.value = true
+  try {
+    const res = await checkinLtxNow()
+    if (res && res.ok) {
+      ElMessage.success(res.result && res.result.already ? '今天已经签到过了' : '签到成功，贡献值已到账')
+    } else {
+      ElMessage.warning('签到未完成：' + ((res && res.result && res.result.error) || '未知原因'))
+    }
+    await refreshAutoStatus()
+  } catch (e) {
+    const detail = (e && e.response && e.response.data && e.response.data.detail) || e.message || e
+    ElMessage.error('签到失败：' + detail)
+  } finally {
+    checkingIn.value = false
+  }
+}
 
 /**
  * 同步状态文案。
@@ -745,6 +957,25 @@ async function updateSnapshot() {
     claimStatus.value = (await getLtxClaimStatus().catch(() => ({}))) || {}
     applyLibrary(await getLtxLibrary())
     await loadActor(current.value)
+    if (res.unchanged) {
+      const claimed = res.claimed && res.claimed.count
+        ? `，自动领取 ${res.claimed.count} 条链接`
+        : (claimQuotaHint.value ? '，' + claimQuotaHint.value : '')
+      ElMessage.success('目录无变化（snapshot 一致），已跳过全量抓取' + claimed)
+      stopProgressPolling()
+      return
+    }
+    if (res.partial) {
+      const total = Number(res.total) || 0
+      const next = Number(res.next_offset) || 0
+      const pct = total ? Math.round((next / total) * 100) : 0
+      ElMessage.info(
+        `快照进行中：已抓 ${next}/${total}（${pct}%）${res.new_codes != null ? '，本轮新增 ' + res.new_codes + ' 部' : ''}，后台会自动续跑，无需重复点击`
+      )
+      startProgressPolling()
+      return
+    }
+    stopProgressPolling()
     const claimed = res.claimed && res.claimed.count
       ? `，自动领取 ${res.claimed.count} 条链接`
       : (claimQuotaHint.value ? '，' + claimQuotaHint.value : '')
@@ -769,10 +1000,19 @@ async function openCredential() {
   credPassValue.value = ''
   credUValue.value = ''
   credResult.value = null
+  acctResult.value = ''
+  acctPassword.value = ''
   try {
     credInfo.value = await getLtxCredential()
   } catch (e) {
     ElMessage.warning('读取凭证状态失败：' + (e.message || e))
+  }
+  try {
+    const a = (credInfo.value && credInfo.value.account) || await getLtxAccount()
+    acctInfo.value = a
+    acctEmail.value = a?.email || ''
+  } catch (e) {
+    /* 账号状态非必需，失败不影响凭证设置 */
   }
 }
 
@@ -830,13 +1070,60 @@ async function saveCredential() {
   }
 }
 
+async function saveAccount(loginNow) {
+  const email = String(acctEmail.value || '').trim()
+  if (!email) {
+    ElMessage.warning('请填写账号邮箱')
+    return
+  }
+  acctSaving.value = true
+  acctResult.value = ''
+  try {
+    const res = await saveLtxAccount({ email, password: acctPassword.value || null, login_now: loginNow })
+    acctInfo.value = res.account || acctInfo.value
+    if (res.account && res.account.email) acctEmail.value = res.account.email
+    acctPassword.value = ''
+    if (res.login) {
+      acctResultOk.value = !!res.login.ok
+      acctResult.value = res.login.ok
+        ? '登录成功（已自动更新可用凭证）'
+        : ('登录未通过：' + (res.login.detail || res.login.error || '未知原因'))
+      if (res.credential) credInfo.value = res.credential
+      if (res.login.ok) loadLibrary()
+    } else {
+      acctResultOk.value = true
+      acctResult.value = '账号已保存，后续自动体检时可用于自动登录'
+    }
+  } catch (e) {
+    acctResultOk.value = false
+    acctResult.value = '保存失败：' + ((e && e.response && e.response.data && e.response.data.detail) || e.message || e)
+  } finally {
+    acctSaving.value = false
+  }
+}
+
+async function removeAccount() {
+  acctSaving.value = true
+  try {
+    acctInfo.value = await deleteLtxAccount()
+    acctEmail.value = ''
+    acctPassword.value = ''
+    acctResultOk.value = true
+    acctResult.value = '已清除账号密码'
+  } catch (e) {
+    acctResultOk.value = false
+    acctResult.value = '清除失败：' + ((e && e.message) || e)
+  } finally {
+    acctSaving.value = false
+  }
+}
+
 function kind(it) {
   const l = (it.links && it.links[0]) || ''
   if (l.startsWith('ed2k://')) return 'ed2k'
   if (l.startsWith('magnet:')) return 'magnet'
   return 'other'
-}
-function kindLabel(it) {
+}function kindLabel(it) {
   const k = kind(it)
   return k === 'ed2k' ? 'ED2K' : k === 'magnet' ? '磁力' : '链接'
 }
@@ -881,7 +1168,7 @@ async function claimLinks(items = []) {
   try {
     const body = items.length
       ? { items }
-      : { limit: Math.min(60, claimRemain.value || 60) }
+      : { limit: claimRemain.value || 120 }
     const res = await claimLtxLinks(body)
     claimStatus.value = (await getLtxClaimStatus()) || {}
     if (res.count) {
@@ -908,9 +1195,96 @@ async function claimLinks(items = []) {
   }
 }
 
-onMounted(() => {
+let progressTimer = null
+
+function startProgressPolling() {
+  if (progressTimer) return
+  progressTimer = setInterval(async () => {
+    try {
+      const st = await getLtxSnapshotStatus()
+      if (st) syncStatus.value = st
+      const p = st && st.progress
+      if (!p || p.done) {
+        stopProgressPolling()
+        try {
+          claimStatus.value = (await getLtxClaimStatus().catch(() => ({}))) || {}
+          applyLibrary(await getLtxLibrary())
+          await loadActor(current.value)
+        } catch (_) { /* ignore */ }
+        ElMessage.success('快照已完成（增量追平）：本轮新增 ' + ((p && p.new_codes != null) ? p.new_codes : '?') + ' 部，已有下载链接均已保留')
+      }
+    } catch (_) { /* ignore */ }
+  }, 6000)
+}
+
+function stopProgressPolling() {
+  if (progressTimer) {
+    clearInterval(progressTimer)
+    progressTimer = null
+  }
+}
+
+let javdbFillTimer = null
+
+function startJavdbFillPolling() {
+  if (javdbFillTimer) return
+  javdbFillTimer = setInterval(async () => {
+    try {
+      const st = await getLtxSnapshotStatus()
+      if (st) syncStatus.value = st
+      const f = st && st.javdb_fill
+      if (!f || !f.running) {
+        if (javdbFillTimer) { clearInterval(javdbFillTimer); javdbFillTimer = null }
+        try {
+          applyLibrary(await getLtxLibrary())
+          await loadActor(current.value)
+        } catch (_) { /* ignore */ }
+        if (f && Number(f.last_added) > 0) {
+          ElMessage.success(`JAVDB 补链完成：本轮为 ${f.last_added} 部 LTX 作品补入下载链接（已有链接均保留）`)
+        }
+      }
+    } catch (_) { /* ignore */ }
+  }, 5000)
+}
+
+async function doJavdbFillNow() {
+  javdbFilling.value = true
+  try {
+    const res = await triggerLtxJavdbFill(40)
+    if (res && res.blocked) {
+      ElMessage.warning(res.error || 'JAVDB 账号风控冷却中，为保护账号暂不能补链')
+      await refreshAutoStatus()
+      return
+    }
+    if (res && res.started === false) {
+      ElMessage.info('JAVDB 补链已经在后台运行中')
+    } else {
+      ElMessage.success('已启动 JAVDB LTX 补链：按缺口演员优先级后台查询，不消耗 LTX 领取额度')
+    }
+    await refreshAutoStatus()
+    startJavdbFillPolling()
+  } catch (e) {
+    const detail = (e && e.response && e.response.data && e.response.data.detail) || e.message || e
+    ElMessage.error('启动 JAVDB 补链失败：' + detail)
+  } finally {
+    javdbFilling.value = false
+  }
+}
+
+onMounted(async () => {
   loadLibrary()
   getLtxClaimStatus().then((s) => { claimStatus.value = s || {} }).catch(() => {})
+  try {
+    const st = await getLtxSnapshotStatus()
+    if (st) syncStatus.value = st
+    if (st && st.progress && !st.progress.done) startProgressPolling()
+    if (st && st.javdb_fill && st.javdb_fill.running) startJavdbFillPolling()
+  } catch (_) { /* ignore */ }
+})
+
+onUnmounted(() => {
+  stopProgressPolling()
+  if (javdbFillTimer) { clearInterval(javdbFillTimer); javdbFillTimer = null }
 })
 </script>
 
@@ -931,8 +1305,7 @@ onMounted(() => {
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 12px;
-  flex-shrink: 0;
-}
+  flex-shrink: 0;}
 .hdr h2 {
   margin: 0 0 5px;
   font-size: 22px;
@@ -960,6 +1333,9 @@ onMounted(() => {
 }
 .hdr .sub .claim-hint {
   color: var(--el-color-warning);
+}
+.hdr .sub .progress-hint {
+  color: var(--el-color-primary);
 }
 .hdr-r {
   display: flex;
@@ -1325,6 +1701,75 @@ onMounted(() => {
 }
 .cred-check {
   margin-top: 10px;
+}
+.acct-divider {
+  margin: 18px 0 12px;
+  font-size: 13px;
+}
+.auto-bar {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  flex-shrink: 0;
+}
+.ab-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.ab-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ab-label {
+  font-size: 12px;
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+.ab-text {
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+.ab-click {
+  cursor: pointer;
+}
+.ab-jobs {
+  margin-top: 5px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.ab-prio {
+  color: var(--el-color-primary);
+}
+.acct-desc {
+  font-size: 12.5px;
+  color: var(--el-text-color-secondary);
+  line-height: 1.7;
+}
+.acct-desc p {
+  margin: 0 0 6px;
+}
+.acct-desc .acct-limit {
+  color: var(--el-text-color-regular);
+}
+.acct-desc .acct-last {
+  color: var(--el-color-info);
+}
+.acct-fields {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 8px;
+}
+.acct-btns {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .cred-result {
   margin-top: 12px;
