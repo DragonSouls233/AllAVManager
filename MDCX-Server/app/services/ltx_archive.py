@@ -271,6 +271,24 @@ def save_credential(raw: str) -> dict:
                 "Cookie 里没有 ltx_pass；请在浏览器 Network 面板复制 "
                 "/api/items 请求的完整 Cookie 头"
             )
+    # 2026-12-29：「已保存的不要轻易丢失」——用户粘贴新 Cookie 若没带 ltx_u（账号登录
+    # 标识）或 cf_clearance，默认沿用旧文件里的值，防止丢掉 ltx_u 导致账号降级成游客
+    # （每日额度从 120 掉到 60、自动签到失效）。显式传入同名项则以新值为准。
+    kept_names = {p.split("=", 1)[0].strip() for p in v.split(";") if p.strip()}
+    old_value, _ = credential_value()
+    preserved = []
+    if old_value and not str(old_value).startswith("env:"):
+        for part in old_value.split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            pname = part.split("=", 1)[0].strip()
+            if pname in ("ltx_u", "cf_clearance") and pname not in kept_names:
+                preserved.append(part)
+    if preserved:
+        v = v + "; " + "; ".join(preserved)
+        logger.info("[ltx] 新凭证未提供的字段已沿用旧值: %s",
+                    [x.split("=", 1)[0] for x in preserved])
     p = credential_path()
     tmp = p.with_suffix(".tmp")
     tmp.write_text(v, encoding="utf-8")
@@ -280,6 +298,171 @@ def save_credential(raw: str) -> dict:
         info["ignored_cookies"] = dropped
     logger.info("[ltx] 验证凭证已更新（页面自助保存，立即生效，无需重启）")
     return info
+
+
+# ------------------------------------------------------------
+# 2026-12-29：LTX 账号密码存储（重点项目自动化，供自动登录刷新凭证用）
+#   _ltx_account.json  : {"email","password","updated_at","last_login_at",
+#                         "last_login_ok","last_error"}
+#   对外只返回 account_info()（绝不含密码）；登录逻辑在 ltx_account.py。
+# ------------------------------------------------------------
+_LTX_ACCOUNT_FILE = "_ltx_account.json"
+
+
+def account_path() -> Path:
+    return archive_dir() / _LTX_ACCOUNT_FILE
+
+
+def read_account() -> dict:
+    """内部读取账号（**含明文密码**，禁止直接透传给前端）。"""
+    p = account_path()
+    try:
+        if p.exists():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        logger.debug("[ltx] 读取账号文件失败", exc_info=True)
+    return {}
+
+
+def account_info() -> dict:
+    """账号配置状态（**绝不返回密码**）。"""
+    d = read_account()
+    email = str(d.get("email") or "").strip()
+    has_pwd = bool(str(d.get("password") or ""))
+    return {
+        "configured": bool(email and has_pwd),
+        "email": email,
+        "has_password": has_pwd,
+        "auto_login": bool(email and has_pwd),
+        "updated_at": d.get("updated_at") or "",
+        "last_login_at": d.get("last_login_at") or "",
+        "last_login_ok": d.get("last_login_ok"),
+        "last_error": d.get("last_error") or "",
+    }
+
+
+def save_account(email: str, password: str | None = None) -> dict:
+    """保存/更新 LTX 账号（密码留空表示保持原密码不变）。"""
+    email = str(email or "").strip()
+    if not email or "@" not in email or "." not in email.split("@")[-1]:
+        raise ValueError("邮箱格式不正确")
+    cur = read_account()
+    if password is not None and str(password).strip():
+        pwd = str(password).strip()
+        if len(pwd) < 8:
+            raise ValueError("密码至少 8 位（与源站要求一致）")
+    else:
+        pwd = str(cur.get("password") or "")
+    if not pwd:
+        raise ValueError("请填写账号密码")
+    data = {
+        "email": email,
+        "password": pwd,
+        "updated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_login_at": cur.get("last_login_at") or "",
+        "last_login_ok": cur.get("last_login_ok"),
+        "last_error": "",
+    }
+    p = account_path()
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(p)
+    logger.info("[ltx] 账号信息已更新（%s），自动登录可用", email)
+    return account_info()
+
+
+_ACCOUNT_CACHE_FILE = "_account_cache.json"
+
+
+def account_cache_path() -> Path:
+    return archive_dir() / _ACCOUNT_CACHE_FILE
+
+
+def read_account_cache() -> dict:
+    p = account_cache_path()
+    try:
+        if p.exists():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def write_account_cache(**patch) -> dict:
+    """合并写入本地账号/签到状态缓存（仅供前端展示，不请求源站）。"""
+    d = read_account_cache()
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(d.get(k), dict):
+            d[k] = {**d[k], **v}
+        else:
+            d[k] = v
+    p = account_cache_path()
+    try:
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        logger.debug("[ltx] 写账号缓存失败", exc_info=True)
+    return d
+
+
+def clear_account() -> dict:
+    """清除已保存的账号密码（直接覆盖为空对象，避免文件删除被占用/拦截）。"""
+    p = account_path()
+    try:
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text("{}", encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        logger.debug("[ltx] 清空账号文件失败", exc_info=True)
+    return account_info()
+
+
+def record_login_result(ok: bool, error: str = "") -> None:
+    """记录最近一次自动登录结果（只写状态，不动账号密码）。"""
+    d = read_account()
+    if not d:
+        return
+    d["last_login_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    d["last_login_ok"] = bool(ok)
+    d["last_error"] = "" if ok else str(error or "")[:300]
+    try:
+        p = account_path()
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(p)
+    except Exception:
+        logger.debug("[ltx] 写入登录结果失败", exc_info=True)
+
+
+def merge_credential_cookie(raw: str) -> dict:
+    """把登录响应下发的新 cookie 合并进现有凭证（保留 cf_clearance 等其余项）。"""
+    incoming = _clean_cookie(raw)
+    pairs = []
+    for part in incoming.split(";"):
+        part = part.strip()
+        if part and "=" in part:
+            pairs.append(part)
+    if not pairs:
+        raise ValueError("没有可合并的 cookie")
+    incoming_names = {p.split("=", 1)[0].strip() for p in pairs}
+    if "ltx_pass" not in incoming_names:
+        raise ValueError("登录响应未下发 ltx_pass，无法更新凭证")
+    old = ""
+    try:
+        p = credential_path()
+        if p.exists():
+            old = _clean_cookie(p.read_text(encoding="utf-8"))
+    except Exception:
+        old = ""
+    kept = [
+        part for part in old.split(";")
+        if part.strip() and part.split("=", 1)[0].strip() not in incoming_names
+    ]
+    merged = "; ".join(kept + pairs)
+    return save_credential(merged)
 
 
 def db_path() -> Path:
@@ -413,6 +596,20 @@ def upsert_items(items: list[dict], remote_updated_at=None, genres_map: dict | N
     c = _conn()
     n = 0
     try:
+        # 2026-12-29：预取旧链接/资源做并集与回填，彻底保证「已保存的链接绝不丢」
+        codes_in = [
+            str(it.get("code") or "").strip() for it in items
+            if str(it.get("code") or "").strip()
+        ]
+        old_map: dict = {}
+        for i in range(0, len(codes_in), 500):
+            chunk = codes_in[i:i + 500]
+            qs = ",".join("?" * len(chunk))
+            for r in c.execute(
+                "SELECT code, links_json, resources_json FROM ltx_items WHERE code IN (%s)" % qs,
+                chunk,
+            ):
+                old_map[r[0]] = (r[1], r[2])
         for it in items:
             code = str(it.get("code") or "").strip()
             if not code:
@@ -421,6 +618,30 @@ def upsert_items(items: list[dict], remote_updated_at=None, genres_map: dict | N
             actors = it.get("actors") or []
             primary = actors[0] if actors else "(未知演员)"
             raw_genres = it.get("genres") or []
+            new_links = list(it.get("links") or [])
+            new_resources = [
+                dict(r) if isinstance(r, dict) else r for r in (it.get("resources") or [])
+            ]
+            old = old_map.get(code)
+            if old:
+                try:
+                    old_links = json.loads(old[0] or "[]")
+                except Exception:  # noqa: BLE001
+                    old_links = []
+                for lk in old_links:
+                    if lk and lk not in new_links:
+                        new_links.append(lk)
+                try:
+                    old_res = json.loads(old[1] or "[]")
+                except Exception:  # noqa: BLE001
+                    old_res = []
+                old_by_id = {
+                    str(r.get("id")): r.get("link") for r in old_res
+                    if isinstance(r, dict) and r.get("id") and r.get("link")
+                }
+                for r in new_resources:
+                    if isinstance(r, dict) and not r.get("link") and old_by_id.get(str(r.get("id"))):
+                        r["link"] = old_by_id[str(r.get("id"))]
             c.execute(
                 """INSERT INTO ltx_items(code, code_norm, title, title_ja, shot, actors_json, primary_actor,
                         cover_url, links_json, resources_json, genres_json, genres_zh, director,
@@ -451,8 +672,8 @@ def upsert_items(items: list[dict], remote_updated_at=None, genres_map: dict | N
                     str(it.get("title") or ""),  # 站点 title = 日文原题
                     str(it.get("shot") or "").strip(),  # 预览精灵图 URL
                     json.dumps(actors, ensure_ascii=False), primary,
-                    it.get("cover") or "", json.dumps(it.get("links") or [], ensure_ascii=False),
-                    json.dumps(it.get("resources") or [], ensure_ascii=False),
+                    it.get("cover") or "",                     json.dumps(new_links, ensure_ascii=False),
+                    json.dumps(new_resources, ensure_ascii=False),
                     json.dumps(raw_genres, ensure_ascii=False),
                     json.dumps(_genre_zh(raw_genres, genres_map), ensure_ascii=False),
                     str(it.get("director") or ""),
@@ -699,6 +920,7 @@ def record_sync_result(
     attempts: int = 1,
     error: str = "",
     with_links: int | None = None,
+    snapshot: str = "",
 ) -> dict:
     """把「最近一次同步尝试」写盘，成功和失败都写。
 
@@ -719,6 +941,8 @@ def record_sync_result(
         # 2026-12-29：记录本次源站实际返回的带链接条数，用来识别
         # 「同步 200 成功但链接为空」的降级响应（不再只看 HTTP 状态）。
         "with_links": with_links,
+        # 2026-12-29：源站目录版本号（顶层 snapshot），用于下次同步做增量判断
+        "snapshot": snapshot or (prev.get("snapshot") or ""),
         "attempts": attempts,
         "error": (error or "")[:300],
         # 上次「成功」的时间要保留，否则失败时无从判断到底多久没成功过
@@ -770,12 +994,25 @@ def snapshot_meta() -> dict:
                 "last_http": st.get("http"),
                 "last_error": st.get("error") or "",
                 "last_with_links": st.get("with_links"),
+                "snapshot": st.get("snapshot") or "",
                 "stale_hours": _stale_hours(st.get("last_ok_at") or ""),
             }
         )
     # 2026-11-12：凭证状态随快照一起下发，页头可直接显示「X 天后过期」并预警，
     # 免得每日定时任务失败时用户还得回控制台查原因。
     meta["credential"] = credential_info()
+    # 2026-12-29：分批快照断点进度（进行中时前端显示「已同步 X / Y」）
+    prog = read_sync_progress()
+    if prog:
+        meta["progress"] = {
+            "snapshot": prog.get("snapshot") or "",
+            "next_offset": int(prog.get("next_offset") or 0),
+            "total": int(prog.get("total") or 0),
+            "done": bool(prog.get("done")),
+            "updated_at": prog.get("updated_at") or "",
+        }
+    else:
+        meta["progress"] = None
     return meta
 
 
@@ -1189,6 +1426,29 @@ def playlists_of_code(code: str) -> list[int]:
     return [r[0] for r in rows]
 
 
+def _sync_progress_path() -> Path:
+    """分批快照的断点进度文件（2026-12-29：避免一次全量抓取触发源站 429）。"""
+    return archive_dir() / "_sync_progress.json"
+
+
+def read_sync_progress() -> dict:
+    try:
+        p = _sync_progress_path()
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    except Exception:
+        return {}
+
+
+def write_sync_progress(data: dict) -> dict:
+    try:
+        _sync_progress_path().write_text(
+            json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+    except Exception:
+        logger.debug("[ltx] 写快照进度失败", exc_info=True)
+    return data
+
+
 def _claim_status_path() -> Path:
     return archive_dir() / "_claim_status.json"
 
@@ -1216,6 +1476,25 @@ def record_claim_result(quota: dict | None, count: int, error: str = "") -> dict
     except Exception:
         logger.debug("[ltx] 写领取状态失败", exc_info=True)
     return st
+
+
+def existing_codes(codes: list) -> set:
+    """返回给定番号里已经存在于本地 ltx.db 的番号集合（用于增量快照停止判断）。"""
+    want = sorted({str(c or "").strip() for c in (codes or []) if str(c or "").strip()})
+    if not want:
+        return set()
+    init_db()
+    out: set = set()
+    c = _conn()
+    try:
+        for i in range(0, len(want), 500):
+            chunk = want[i:i + 500]
+            qs = ",".join("?" * len(chunk))
+            for r in c.execute("SELECT code FROM ltx_items WHERE code IN (%s)" % qs, chunk):
+                out.add(r[0])
+    finally:
+        c.close()
+    return out
 
 
 def apply_claimed_links(results: list[dict]) -> int:
@@ -1266,37 +1545,120 @@ def apply_claimed_links(results: list[dict]) -> int:
     return n
 
 
-def claimable_items(limit: int = 60) -> list[dict]:
-    """挑「本地缺失 + 有 resources 但尚未领到 link」的作品，供按需领取。"""
+def priority_unlinked_items(limit: int = 100, require_resources: bool = True) -> list[dict]:
+    """按「最值得先补齐」的优先级挑尚未有链接、且本地还没有的演员作品。
+
+    排序规则（2026-12-29 用户要求，对照演员列表卡片「本地 have / 总数 count」）：
+      1. 所属演员的本地拥有率 ``have / count`` **越高越优先**
+         （例如 105/109≈96% 的新ありな 优先于 99/109≈91% 的桃乃木かな，再优先于 69/96 的森日向子）；
+      2. 拥有率相同时，演员缺口 ``missing = count - have`` **越小越优先**；
+      3. 再按演员本地拥有数 ``have`` 降序、番号升序。
+
+    ``require_resources=True`` 供 LTX 源站领取用（必须有可领的 resources）；
+    ``False`` 供 JAVDB 补链用（只要本地没有、库内还没链接即可尝试）。
+    """
     init_db()
     local = local_jav_ltx_codes()
     c = _conn()
     try:
-        rows = c.execute(
-            "SELECT code, code_norm, primary_actor, resources_json FROM ltx_items ORDER BY code"
+        all_rows = c.execute(
+            "SELECT code, code_norm, primary_actor, resources_json, links_json FROM ltx_items"
         ).fetchall()
     finally:
         c.close()
-    out: list[dict] = []
-    for code, norm, actor, rj in rows:
+
+    # 先按演员统计 have / count（与 list_actors 完全同一口径）
+    actor_tot: dict[str, int] = {}
+    actor_have: dict[str, int] = {}
+    for code, norm, actor, rj, lj in all_rows:
+        a = actor or "(未知演员)"
+        actor_tot[a] = actor_tot.get(a, 0) + 1
         if norm_ltx_code(norm or str(code).upper()) in local:
+            actor_have[a] = actor_have.get(a, 0) + 1
+
+    candidates = []
+    for code, norm, actor, rj, lj in all_rows:
+        a = actor or "(未知演员)"
+        norm_c = norm_ltx_code(norm or str(code).upper())
+        # 本地已经下载有的不需要下载链接
+        if norm_c in local:
+            continue
+        # 已有主链接的跳过
+        if lj and lj not in ("", "[]"):
             continue
         try:
             resources = json.loads(rj or "[]")
         except Exception:  # noqa: BLE001
             resources = []
-        if not resources or not isinstance(resources[0], dict):
+        rid = ""
+        if resources and isinstance(resources[0], dict):
+            if resources[0].get("link"):
+                continue
+            rid = str(resources[0].get("id") or "")
+        if require_resources and not rid:
             continue
-        if resources[0].get("link"):
-            continue
-        out.append({
+        tot = actor_tot.get(a, 1)
+        have = actor_have.get(a, 0)
+        ratio = have / max(1, tot)
+        missing = tot - have
+        candidates.append({
             "code": code,
-            "resourceId": str(resources[0].get("id") or ""),
-            "actor": actor or "",
+            "resourceId": rid,
+            "actor": a,
+            "have": have,
+            "total": tot,
+            "missing": missing,
+            "_ratio": ratio,
         })
-        if len(out) >= max(1, int(limit or 60)):
-            break
+
+    candidates.sort(key=lambda x: (-round(x["_ratio"], 6), x["missing"], -x["have"], x["code"]))
+    out = candidates[:max(1, int(limit or 60))]
+    for x in out:
+        x.pop("_ratio", None)
     return out
+
+
+def claimable_items(limit: int = 60) -> list[dict]:
+    """挑供 LTX 源站领取的条目：缺口小/本地拥有率高的演员优先（已修复重复领取 bug）。"""
+    return [
+        {"code": x["code"], "resourceId": x["resourceId"], "actor": x["actor"]}
+        for x in priority_unlinked_items(limit, require_resources=True)
+    ]
+
+
+def merge_links_by_code(code: str, links: list[str]) -> bool:
+    """把外部来源（如 JAVDB 磁力）的链接合并进 ``links_json``，保留原有链接、不动 resources。"""
+    code = str(code or "").strip()
+    clean = [str(x).strip() for x in (links or []) if str(x or "").strip()]
+    if not code or not clean:
+        return False
+    init_db()
+    c = _conn()
+    try:
+        row = c.execute("SELECT links_json FROM ltx_items WHERE code=?", (code,)).fetchone()
+        if not row:
+            return False
+        try:
+            cur = json.loads(row[0] or "[]")
+            if not isinstance(cur, list):
+                cur = []
+        except Exception:  # noqa: BLE001
+            cur = []
+        merged = list(cur)
+        added = 0
+        for lk in clean:
+            if lk not in merged:
+                merged.append(lk)
+                added += 1
+        if added:
+            c.execute(
+                "UPDATE ltx_items SET links_json=? WHERE code=?",
+                (json.dumps(merged, ensure_ascii=False), code),
+            )
+            c.commit()
+        return added > 0
+    finally:
+        c.close()
 
 
 def query_gap() -> dict:

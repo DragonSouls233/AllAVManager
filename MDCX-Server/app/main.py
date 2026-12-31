@@ -613,40 +613,151 @@ async def _lifespan_impl(app: FastAPI):
     except Exception as e:
         logger.warning(f"自动整理定时任务启动失败: {e}")
 
-    # 启动 LTX 下载链接每日自动领取（2026-12-29 源站改版：真实链接须按需 claim，
-    # 每日限额 120 条、00:00 重置；额度用尽时 claim_links_auto 直接跳过不请求源站）
+    # 启动 LTX 账号自动化（2026-12-29）：
+    #   00:03 每日签到（+贡献值，长期提升账号等级与每日领取额度）
+    #   00:06 目录指纹检查，有变化则开启新一轮分批快照
+    #   00:10 按当日额度自动领取下载链接（Lv.1=120，升级后自动按新额度，不写死 120）
+    #   每 30s 分批快照续跑（进度未完成时），429 冷却期自动跳过
     try:
         from apscheduler.triggers.cron import CronTrigger
-        from app.services.ltx_auto_claim import claim_links_auto
+        from apscheduler.triggers.interval import IntervalTrigger
+        from app.services.ltx_auto_claim import checkin_daily, claim_links_auto
         from app.utils.scheduler_factory import make_scheduler
 
         _ltx_claim_scheduler = make_scheduler()
 
+        async def _ltx_checkin_job():
+            try:
+                from app.services.ltx_account import ensure_credential
+                ens = await asyncio.to_thread(ensure_credential)
+                if ens.get("action") == "auto_login":
+                    logger.info("LTX 凭证临期自动登录：ok=%s", ens.get("ok"))
+                res = await asyncio.to_thread(checkin_daily)
+                if res.get("ok"):
+                    logger.info("LTX 每日签到：%s，贡献值 %s（累计签到 %s 天）",
+                                "今日已签" if res.get("already") else "签到成功",
+                                res.get("score"), res.get("checkins"))
+                else:
+                    logger.warning("LTX 每日签到失败: %s", res.get("error") or res)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LTX 每日签到异常: %s", exc)
+
+        async def _ltx_credential_guard_job():
+            """凭证体检：临期/过期且已配账号密码时自动登录续期（不请求源站则零开销）。"""
+            try:
+                from app.services.ltx_account import ensure_credential
+                ens = await asyncio.to_thread(ensure_credential)
+                if ens.get("action") == "auto_login":
+                    logger.info("LTX 凭证体检自动登录：ok=%s", ens.get("ok"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LTX 凭证体检异常: %s", exc)
+
         async def _ltx_auto_claim_job():
             try:
-                res = await asyncio.to_thread(claim_links_auto, 120)
+                res = await asyncio.to_thread(claim_links_auto, None, 2000)
                 if res.get("count"):
                     logger.info("LTX 自动领取完成：%s 条，额度 %s",
                                 res["count"], res.get("quota"))
+                else:
+                    logger.info("LTX 自动领取跳过：%s",
+                                res.get("skipped") or res.get("error") or "无可领项")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("LTX 自动领取异常: %s", exc)
 
+        # 注意：JAVDB LTX 补链不设每日定时自动跑——2026-12-29 批量查询触发 JAVDB 官方
+        # 「浏览过快」临时封禁（BannedUser），改为仅前端手动慢速触发并带封禁熔断保护。
+
+        async def _ltx_daily_catalog_job():
+            """每日目录指纹检查：有变化则开启新一轮分批快照（无变化仅 1 次轻量请求）。"""
+            try:
+                import time as _t
+                from app.api.routes import jav_routes as _jr
+                if _jr._ltx_rate_limit_until > _t.time():
+                    return
+                lock = _jr._ltx_lock()
+                if lock.locked():
+                    return
+                async with lock:
+                    res = await asyncio.to_thread(_jr._do_ltx_refresh, 1, False)
+                    if res.get("ok"):
+                        logger.info(
+                            "LTX 每日目录检查：unchanged=%s partial=%s done=%s（%s/%s）",
+                            res.get("unchanged"), res.get("partial"), res.get("done"),
+                            res.get("next_offset"), res.get("total"),
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LTX 每日目录检查异常: %s", exc)
+
+        _ltx_claim_scheduler.add_job(
+            _ltx_checkin_job,
+            trigger=CronTrigger(hour=0, minute=3),
+            id="ltx_checkin_daily",
+            replace_existing=True,
+        )
+        _ltx_claim_scheduler.add_job(
+            _ltx_daily_catalog_job,
+            trigger=CronTrigger(hour=0, minute=6),
+            id="ltx_daily_catalog",
+            replace_existing=True,
+        )
         _ltx_claim_scheduler.add_job(
             _ltx_auto_claim_job,
             trigger=CronTrigger(hour=0, minute=10),
             id="ltx_auto_claim_daily",
             replace_existing=True,
         )
+
+        async def _ltx_batch_resume_job():
+            try:
+                from app.services import ltx_archive
+                prog = ltx_archive.read_sync_progress()
+                if not prog or prog.get("done"):
+                    return
+                import time as _t
+                from app.api.routes import jav_routes as _jr
+                if _jr._ltx_rate_limit_until > _t.time():
+                    return
+                lock = _jr._ltx_lock()
+                if lock.locked():
+                    return
+                async with lock:
+                    res = await asyncio.to_thread(_jr._do_ltx_refresh, 1, False)
+                    if res.get("ok"):
+                        logger.info(
+                            "LTX 分批快照续跑：offset %s → %s / %s，done=%s",
+                            res.get("batch_offset"), res.get("next_offset"),
+                            res.get("total"), res.get("done"),
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("LTX 分批快照续跑异常: %s", exc)
+
+        _ltx_claim_scheduler.add_job(
+            _ltx_credential_guard_job,
+            trigger=CronTrigger(hour="6,12,18,23", minute=50),
+            id="ltx_credential_guard",
+            replace_existing=True,
+        )
+        _ltx_claim_scheduler.add_job(
+            _ltx_batch_resume_job,
+            trigger=IntervalTrigger(seconds=30),
+            id="ltx_batch_resume",
+            replace_existing=True,
+        )
         _ltx_claim_scheduler.start()
 
         async def _ltx_auto_claim_startup():
-            await asyncio.sleep(30)
+            # 启动补签（已签安全返回）；等握手限流窗口过后再领取
+            await _ltx_checkin_job()
+            await asyncio.sleep(65)
             await _ltx_auto_claim_job()
 
         asyncio.create_task(_ltx_auto_claim_startup())
-        logger.info("LTX 每日自动领取链接任务已启动（每天 00:10，启动时补领一次）")
+        logger.info(
+            "LTX 每日任务已启动：00:03 签到 / 00:06 目录快照 / 00:10 领取链接 / "
+            "每 30s 分批续跑 / 凭证体检（6/12/18/23 点 50 分，已配账号自动登录）；JAVDB 补链为手动慢速防封号模式"
+        )
     except Exception as e:
-        logger.warning(f"LTX 自动领取任务启动失败: {e}")
+        logger.warning(f"LTX 自动任务启动失败: {e}")
 
     # 启动配置监视器：GUI 工具修改 media_dirs 后自动重新扫描（无需重启服务端）
     try:

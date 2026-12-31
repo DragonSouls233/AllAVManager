@@ -53,6 +53,9 @@ VERSION_TAG = "ltx-api-response-v1"
 PAGE_LIMIT = 100
 QUERY_LIMIT = 60  # 与源站前端 Kl=60 一致，避免超过服务端分页上限
 MAX_PAGES = 500
+# 2026-12-29：源站按请求速率限流，238 页无间隔连发会从中途起持续 429。
+# 分页之间加节流，把全量抓取压到 2~3 分钟且不再撞限流窗口。
+PAGE_INTERVAL = 0.35
 # 🔴 会话级 cookie：必须由握手响应 ``Set-Cookie`` 下发（Path=/api），
 # **绝不能用外部复制来的值预置**。2026-12-03 实测：预置 ltx_crypto 后 jar 里同时存在
 # "/"（外部值）与 "/api"（握手新值）两个同名 cookie，服务端判定会话不符 →
@@ -337,17 +340,19 @@ class LtxClient:
                     ra = int((r.headers.get("Retry-After") or "0").strip())
                 except Exception:  # noqa: BLE001
                     ra = 0
-                wait = min(ra or (2 ** attempt), 15)
                 last = LtxRemoteError("HTTP %s（临时故障）" % r.status_code)
                 if r.status_code == 429:
                     rate_fail += 1
                     # 2026-12-29：源站对 /api/items/query 限流时，旧版 8×15s 重试
                     # + 外层 2 次 + legacy 回退会卡满 240s，直接把前端拖到 axios 超时。
-                    # 连续 3 次 429 即判定源站限流，快速失败让调用方进入冷却。
+                    # 退避逐步拉长（10/20/25s）给源站窗口恢复时间，连续 3 次即快速失败。
+                    wait = min(ra or (10 * rate_fail), 25)
                     if rate_fail >= 3:
                         raise LtxRateLimitedError(
                             "LTX 源站限流 HTTP 429（连续 %d 次），请稍后再试" % rate_fail
                         )
+                else:
+                    wait = min(ra or (2 ** attempt), 15)
                 logger.warning(
                     "[ltx] 请求 %s %s HTTP %s（临时故障），%ss 后重试 %d/8（保持会话）",
                     method, path, r.status_code, wait, attempt + 1,
@@ -469,6 +474,74 @@ class LtxClient:
             out.extend(items)
         return out
 
+    def fetch_catalog_fingerprint(self) -> dict:
+        """轻量指纹请求（limit=1, metadata=false），仅取顶层 snapshot/total/updated_at。
+
+        用来判断源站目录是否有变化；未变时直接跳过 238 页全量抓取，
+        避免反复触发源站速率限流。
+        """
+        d = self._post_json(QUERY_PATH, {
+            "metadata": False, "offset": 0, "limit": 1, "status": "all",
+        })
+        return {
+            "snapshot": str(d.get("snapshot") or ""),
+            "total": int(d.get("total") or 0),
+            "updated_at": d.get("updated_at"),
+        }
+
+    def fetch_catalog_batch(self, offset: int = 0, pages: int = 10) -> dict:
+        """分批抓取目录：从 ``offset`` 起最多 ``pages`` 页（每页 QUERY_LIMIT 条）。
+
+        2026-12-29：源站按请求速率限流，一次 238 页全量必然中途 429；
+        改为每批 10 页（600 条）分段抓取 + 批间冷却，由调用方持久化进度续跑。
+
+        返回：items / offset / next_offset / total / done / updated_at，
+        以及首批（offset=0）才有的顶层 avatars / genres。
+        """
+        pages = max(1, int(pages or 1))
+        start = max(0, int(offset or 0))
+        cur = start
+        items: list = []
+        seen: set = set()
+        first_page = None
+        total = 0
+        done = False
+        for i in range(pages):
+            page = self._post_json(QUERY_PATH, {
+                "metadata": True, "offset": cur, "limit": QUERY_LIMIT, "status": "all",
+            })
+            if first_page is None:
+                first_page = page
+                total = int(page.get("total") or 0)
+            batch = page.get("items") or []
+            if not batch:
+                done = True
+                break
+            for it in batch:
+                code = it.get("code")
+                if code and code in seen:
+                    continue
+                if code:
+                    seen.add(code)
+                items.append(it)
+            cur += len(batch)
+            if total and cur >= total:
+                done = True
+                break
+            if i + 1 < pages:
+                time.sleep(PAGE_INTERVAL)
+        self._normalize_items(items)
+        return {
+            "items": items,
+            "offset": start,
+            "next_offset": cur,
+            "total": total or cur,
+            "done": done,
+            "updated_at": first_page.get("updated_at") if first_page else None,
+            "avatars": (first_page.get("avatars") or {}) if first_page else {},
+            "genres": (first_page.get("genres") or {}) if first_page else {},
+        }
+
     def fetch_catalog(self) -> dict:
         """拉全量作品 + 元数据（含下载链接）。
 
@@ -517,6 +590,7 @@ class LtxClient:
             if pages >= MAX_PAGES:
                 logger.warning("[ltx] 分页达到上限 %d，停止（已取 %d / 共 %s）", MAX_PAGES, offset, total)
                 break
+            time.sleep(PAGE_INTERVAL)
             page = self._post_json(QUERY_PATH, body(offset))
         n_link, n_res, n_sub = self._normalize_items(items)
         logger.info(
@@ -561,6 +635,7 @@ class LtxClient:
             if pages >= MAX_PAGES:
                 logger.warning("[ltx] 分页达到上限 %d，停止（已取 %d / 共 %s）", MAX_PAGES, offset, total)
                 break
+            time.sleep(PAGE_INTERVAL)
         n_link, n_res, n_sub = self._normalize_items(items)
         logger.info(
             "[ltx] GET 抓取 %d 部（total=%s, %d 页）：带链接 %d、多资源 %d、字幕 %d",

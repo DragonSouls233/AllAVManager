@@ -177,6 +177,87 @@ def _save_cached_token(token: str, username: Optional[str]) -> None:
     except Exception as e:  # noqa: BLE001
         log.debug("写入 JavDB token 缓存失败: %s", e)
 
+
+# --- BannedUser 熔断与登录冷却（2026-12-29）--------------------------------
+# 背景：账号被 JAVDB 判定浏览过快返回 BannedUser（临时封禁、自动解封）时，
+# 若继续反复提交验证码登录会延长封禁；此前 _login_v2 一次最多重试 10 次、
+# _request 外层重试还会重复触发 login，导致单次请求放大成几十次登录请求。
+_BAN_CACHE_FILE = "javdb_app_ban.json"
+_BAN_DEFAULT_COOLDOWN_SEC = 6 * 3600
+_PROCESS_BAN_UNTIL: list[float] = [0.0]
+_LOGIN_FAIL_UNTIL: list[float] = [0.0]
+
+
+def _ban_cache_path() -> Optional[Path]:
+    try:
+        from app.config.manager import DATA_DIR
+        return Path(DATA_DIR) / _BAN_CACHE_FILE
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def read_ban_state() -> dict:
+    """返回当前 JAVDB 账号封禁冷却状态（``active=True`` 时禁止一切自动重登/请求）。"""
+    until = float(_PROCESS_BAN_UNTIL[0] or 0.0)
+    msg = ""
+    p = _ban_cache_path()
+    if p is not None and p.exists():
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8") or "{}")
+            until = max(until, float(obj.get("banned_until") or 0))
+            msg = str(obj.get("message") or "")
+        except Exception:  # noqa: BLE001
+            pass
+    now = time.time()
+    if until > now:
+        return {
+            "active": True,
+            "banned_until": until,
+            "remaining_seconds": int(until - now),
+            "message": msg,
+        }
+    return {"active": False, "banned_until": 0, "remaining_seconds": 0, "message": msg if until > 0 else ""}
+
+
+def _record_ban(message: str) -> dict:
+    """记录 BannedUser 冷却截止时间并落盘（默认 6 小时，能从消息解析时长则按消息）。"""
+    import re as _re
+    cooldown = float(_BAN_DEFAULT_COOLDOWN_SEC)
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*(day|days|hour|hours|hr|hrs|minute|minutes|min|mins)\b", str(message or ""), _re.I)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        if unit.startswith("day"):
+            cooldown = val * 86400
+        elif unit.startswith(("hour", "hr")):
+            cooldown = val * 3600
+        else:
+            cooldown = val * 60
+    cooldown = max(1800.0, min(cooldown, 172800.0))  # 30 分钟 ~ 48 小时之间
+    until = time.time() + cooldown
+    _PROCESS_BAN_UNTIL[0] = until
+    p = _ban_cache_path()
+    if p is not None:
+        try:
+            p.write_text(
+                json.dumps({"banned_until": until, "message": str(message or "")[:400], "ts": int(time.time())}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception as e:  # noqa: BLE001
+            log.debug("写入 JavDB 封禁冷却文件失败: %s", e)
+    return read_ban_state()
+
+
+def _clear_ban_state() -> None:
+    _PROCESS_BAN_UNTIL[0] = 0.0
+    p = _ban_cache_path()
+    if p is not None:
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"banned_until": 0, "message": "", "ts": int(time.time())}, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+
 # search movie_type 分区掩码
 ZONES = {
     "censored": 0,    # 有码
@@ -386,6 +467,10 @@ class JavDBAppClient:
         self._password = password or None
         self._token: Optional[str] = (token or "").strip() or None
         self._token_lock: Optional[asyncio.Lock] = None
+        # 最近一次请求错误分类（供调用方区分「真的没有数据」与「请求失败/被封」）
+        self.last_error_action: Optional[str] = None
+        self.last_error_http: Optional[int] = None
+        self.last_error_message: str = ""
 
     def has_credentials(self) -> bool:
         """是否具备登录能力（预置 token 或账号密码）。"""
@@ -515,6 +600,16 @@ class JavDBAppClient:
         if not user or not pwd:
             log.warning("JavDB App 登录跳过：未配置用户名/密码")
             return None
+        bs = read_ban_state()
+        if bs.get("active"):
+            self.last_error_action = "BannedUser"
+            self.last_error_message = bs.get("message") or ""
+            log.info("JavDB 账号处于封禁冷却中（剩 %s 分钟），跳过重登保护账号", int(bs["remaining_seconds"] / 60))
+            return None
+        if _LOGIN_FAIL_UNTIL[0] > time.time():
+            self.last_error_action = self.last_error_action or "LoginCooldown"
+            log.debug("JavDB 登录失败冷却中，暂不重登")
+            return None
 
         # ---- X-JD v2 登录（服务端要求图形验证码）----
         if self._use_v2:
@@ -545,10 +640,17 @@ class JavDBAppClient:
             log.warning("JavDB App 登录响应非 JSON: %s", e)
             return None
         if not env.get("success"):
+            act = str(env.get("action") or "")
+            msg = str(env.get("message") or "")
+            self.last_error_action = act or None
+            self.last_error_message = msg[:300]
             log.warning(
                 "JavDB App 登录失败: action=%s message=%s",
                 env.get("action"), env.get("message"),
             )
+            if act == "BannedUser":
+                _record_ban(msg)
+            _LOGIN_FAIL_UNTIL[0] = time.time() + 90
             return None
         data = env.get("data") or {}
         tk = str(data.get("token") or data.get("access_token") or "").strip()
@@ -567,11 +669,12 @@ class JavDBAppClient:
         return tk
 
     async def _login_v2(
-        self, user: str, pwd: str, max_retry: int = 10
+        self, user: str, pwd: str, max_retry: int = 2
     ) -> Optional[str]:
         """X-JD v2 登录：验证码挑战 → OCR → 提交 → token。
 
-        服务端对纯密码登录返回 UpgradeRequired（实为"需要验证码"信号）。
+        2026-12-29 风控保护：默认最多 2 次尝试（原 10 次），遇到 ``BannedUser``
+        立即熔断停止，``InvalidCaptcha`` 间隔 2s 再试；全部失败后设 90s 登录冷却。
         """
         import base64
         from urllib.parse import urlencode
@@ -582,6 +685,9 @@ class JavDBAppClient:
             return None
         client = await self._get_client()
         for attempt in range(max_retry):
+            if read_ban_state().get("active"):
+                self.last_error_action = "BannedUser"
+                return None
             # 1) 取验证码（POST，公共参数做 form，body 即签名输入）
             body = urlencode(sorted(self._public_params().items())).encode()
             h = self._v2_headers(creds, "POST", CAPTCHA_PATH, "", body)
@@ -599,6 +705,8 @@ class JavDBAppClient:
             answer = _ocr(base64.b64decode(ch["image"]))
             if not answer:
                 log.warning("JavDB v2 验证码无法识别（%d/%d）", attempt + 1, max_retry)
+                if attempt + 1 < max_retry:
+                    await asyncio.sleep(2.0)
                 continue
             # 3) 提交登录
             params = self._public_params()
@@ -627,8 +735,18 @@ class JavDBAppClient:
                     _save_cached_token(tk, user)
                     log.info("JavDB v2 登录成功（第 %d 次）", attempt + 1)
                     return tk
-            log.debug("v2 登录未成功: action=%s（%d/%d）",
-                      env.get("action"), attempt + 1, max_retry)
+            action = str(env.get("action") or "")
+            msg = str(env.get("message") or "")
+            self.last_error_action = action or None
+            self.last_error_message = msg[:300]
+            if action == "BannedUser":
+                _record_ban(msg)
+                log.warning("JavDB 账号触发临时封禁（BannedUser），已熔断停止登录：%s", msg[:200])
+                return None
+            log.debug("v2 登录未成功: action=%s（%d/%d）", action, attempt + 1, max_retry)
+            if attempt + 1 < max_retry:
+                await asyncio.sleep(2.0)
+        _LOGIN_FAIL_UNTIL[0] = time.time() + 90
         return None
 
     async def _ensure_token(self) -> Optional[str]:
@@ -667,6 +785,12 @@ class JavDBAppClient:
 
         auth=True（默认）自动携带登录态，鉴权失效时清 token 重登一次。
         """
+        self.last_error_action = None
+        self.last_error_http = None
+        self.last_error_message = ""
+        if auth and read_ban_state().get("active"):
+            self.last_error_action = "BannedUser"
+            return None
         base = await self.ensure_base()
         client = await self._get_client()
         last_err: Optional[Exception] = None
@@ -703,17 +827,31 @@ class JavDBAppClient:
                     r = await client.request(method, url, headers=headers)
             except httpx.HTTPError as e:
                 last_err = e
+                self.last_error_http = 0
+                self.last_error_action = "NetworkError"
                 continue
             if r.status_code >= 400:
                 last_err = RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
+                self.last_error_http = r.status_code
+                self.last_error_action = "HTTPError"
+                if r.status_code == 429:
+                    log.warning("JavDB app api 返回 HTTP 429 限流，立即停止本轮重试")
+                    return None
                 continue
             try:
                 env = r.json()
             except Exception as e:  # noqa: BLE001
                 last_err = e
+                self.last_error_action = "InvalidJson"
                 continue
             if not env.get("success"):
                 action = str(env.get("action") or "")
+                self.last_error_action = action or None
+                self.last_error_message = str(env.get("message") or "")[:300]
+                if action == "BannedUser":
+                    _record_ban(self.last_error_message)
+                    log.warning("JavDB 接口返回 BannedUser（账号临时封禁），立即熔断：%s", self.last_error_message[:200])
+                    return None
                 # v2 设备失效 ⇒ 强制重登设备一次并重试（不占传输重试）
                 if self._use_v2 and action == "DeviceExpired" and not device_relogged:
                     log.info("JavDB v2 设备失效，重新登记后重试")

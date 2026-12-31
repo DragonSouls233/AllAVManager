@@ -3802,6 +3802,7 @@ def _fetch_ltx_catalog_sync(
     attempts: int = 1,
     per_timeout: int = 60,
     backoff: tuple = (5, 15),
+    force: bool = False,
 ) -> dict:
     """同步抓取线上 LTX 库（走内置代理；服务器直连外网受限，必须带代理）。
 
@@ -3811,9 +3812,14 @@ def _fetch_ltx_catalog_sync(
 
     ``attempts`` 次整体重试；验证类错误（LtxAuthError）不重试、直接抛给上层，
     让前端状态条提示用户去『凭证设置』更新 ltx_pass。
+
+    2026-12-29：先发一次 limit=1 的轻量指纹请求比对顶层 ``snapshot``，
+    目录未变化时直接返回 ``{"unchanged": True}``，跳过 238 页全量抓取，
+    避免反复撞源站速率限流；``force=True`` 可强制全量。
     """
     import time as _time
 
+    from app.services import ltx_archive
     from app.services.ltx_remote import LtxAuthError, LtxClient, LtxRateLimitedError
     from app.services.proxy_manager import get_effective_proxy_url
 
@@ -3834,7 +3840,19 @@ def _fetch_ltx_catalog_sync(
             _time.sleep(wait)
         client = LtxClient(cookie, proxy, timeout=max(15, int(per_timeout or 60)))
         try:
+            fp = client.fetch_catalog_fingerprint()
+            prev = ltx_archive.read_sync_status()
+            if (not force) and fp.get("snapshot") and fp["snapshot"] == (prev.get("snapshot") or ""):
+                logger.info("[ltx] 目录未变化（snapshot=%s），跳过全量抓取",
+                            fp["snapshot"][:12])
+                return {
+                    "unchanged": True,
+                    "snapshot": fp["snapshot"],
+                    "total": fp.get("total") or 0,
+                    "updated_at": fp.get("updated_at"),
+                }
             data = client.fetch_catalog()
+            data["snapshot"] = fp.get("snapshot") or ""
             # 2026-12-02：复用同一加密会话顺带拉公开片单广场，不额外握手
             # （站点握手有 1 次/分钟限流 + WAF，重建会话会 403）。
             # 片单失败绝不能拖垮主片库快照，所以就地吞掉并留痕。
@@ -3854,12 +3872,127 @@ def _fetch_ltx_catalog_sync(
     raise RuntimeError(last_err or "抓取失败")
 
 
-def _do_ltx_refresh(attempts: int = 2) -> dict:
-    """抓 → upsert → 头像映射 → 后台下封面（同步函数，供 ``to_thread`` 调用）。
+# ---- 2026-12-29 分批快照（避免一次性全量触发源站 429）-------------------
+# 每批最多抓 10 页（600 条），批间由后台任务冷却后自动续跑；
+# 会话跨批复用（握手有 1 次/分钟限流，不能每批重新握手）。
+_LTX_BATCH_PAGES = 10
+_LTX_BATCH_COOLDOWN = 15.0  # 批间冷却秒数（后台续跑任务间隔）
+_ltx_shared_client: dict = {"key": None, "client": None, "lock": None}
 
-    无论成功失败都写 ``ltx_archive/_sync_status.json``，前端据此显示
-    「上次同步 时间 / 失败原因」，不再用 ``MAX(fetched_at)`` 冒充。
-    2026-11-12 抽出：凭证自助保存后可选「立即同步」，复用同一条链路。
+
+def _ltx_client_shared(cookie: str, proxy: str, timeout: int = 60):
+    """跨批复用同一个 LtxClient 会话（cookie/proxy 变化时自动重建）。"""
+    import threading
+
+    from app.services.ltx_remote import LtxClient
+
+    if _ltx_shared_client["lock"] is None:
+        _ltx_shared_client["lock"] = threading.Lock()
+    key = (cookie or "", proxy or "")
+    with _ltx_shared_client["lock"]:
+        cur = _ltx_shared_client["client"]
+        if cur is not None and _ltx_shared_client["key"] == key:
+            return cur
+        if cur is not None:
+            try:
+                cur.close()
+            except Exception:  # noqa: BLE001
+                pass
+        cur = LtxClient(cookie, proxy, timeout=timeout)
+        _ltx_shared_client["key"] = key
+        _ltx_shared_client["client"] = cur
+        return cur
+
+
+def _ltx_reset_shared_client() -> None:
+    """释放共享会话（测试 / 凭证变更时调用）。"""
+    cur = _ltx_shared_client.get("client")
+    if cur is not None:
+        try:
+            cur.close()
+        except Exception:  # noqa: BLE001
+            pass
+    _ltx_shared_client["client"] = None
+    _ltx_shared_client["key"] = None
+
+
+def _fetch_ltx_fingerprint_sync(attempts: int = 1) -> dict:
+    """轻量指纹：只发 1 次 limit=1 请求，拿 snapshot/total。"""
+    import time
+
+    from app.services.ltx_remote import LtxAuthError, LtxRateLimitedError
+    from app.services.proxy_manager import get_effective_proxy_url
+
+    proxy = get_effective_proxy_url(url=_LTX_REMOTE_URL)
+    cookie = _ltx_sync_cookie()
+    last_err = ""
+    for i in range(max(1, int(attempts or 1))):
+        if i:
+            time.sleep(5)
+        client = _ltx_client_shared(cookie, proxy, timeout=60)
+        try:
+            return client.fetch_catalog_fingerprint()
+        except (LtxAuthError, LtxRateLimitedError):
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_err = "%s: %s" % (type(e).__name__, str(e)[:180])
+    raise RuntimeError(last_err or "获取目录指纹失败")
+
+
+def _fetch_ltx_batch_sync(offset: int, pages: int = _LTX_BATCH_PAGES,
+                          attempts: int = 1) -> dict:
+    """抓取一批目录（offset 起 pages 页），首批顺带拉片单广场。"""
+    import time
+
+    from app.services.ltx_remote import LtxAuthError, LtxRateLimitedError
+    from app.services.proxy_manager import get_effective_proxy_url
+
+    proxy = get_effective_proxy_url(url=_LTX_REMOTE_URL)
+    cookie = _ltx_sync_cookie()
+    last_err = ""
+    for i in range(max(1, int(attempts or 1))):
+        if i:
+            time.sleep(8)
+        client = _ltx_client_shared(cookie, proxy, timeout=60)
+        try:
+            data = client.fetch_catalog_batch(offset, pages)
+            data["lists"] = []
+            if int(offset or 0) == 0:
+                # 2026-12-02：复用同一加密会话顺带拉公开片单广场，不额外握手。
+                try:
+                    data["lists"] = client.fetch_lists()
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("[ltx] 片单快照失败（不影响影片库）: %s: %s",
+                                   type(e).__name__, str(e)[:160])
+            return data
+        except (LtxAuthError, LtxRateLimitedError):
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_err = "%s: %s" % (type(e).__name__, str(e)[:180])
+    raise RuntimeError(last_err or "抓取失败")
+
+
+def _ltx_auto_claim_safe() -> dict:
+    """同步后自动领取链接（容错：失败不影响快照成功）。"""
+    claimed = {"ok": True, "count": 0, "skipped": "quota_exhausted"}
+    try:
+        from app.services.ltx_auto_claim import claim_links_auto
+        claimed = claim_links_auto(limit=2000)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[ltx] 同步后自动领取链接失败（不影响快照）: %s: %s",
+                       type(e).__name__, str(e)[:160])
+    return claimed
+
+
+def _do_ltx_refresh(attempts: int = 2, force: bool = False,
+                    batch_pages: int = _LTX_BATCH_PAGES, full: bool = False) -> dict:
+    """分批快照：指纹比对 → 抓一批（≤ batch_pages 页）→ 落库 → 记录断点进度。
+
+    2026-12-29：源站按速率限流，一次性 238 页全量必中途 429；改为每批最多
+    10 页（600 条）写入 ``_sync_progress.json``，由后台续跑任务按冷却间隔
+    自动推进剩余批次直到 ``done``。
+    - 目录 snapshot 未变且已完成：直接跳过全量，只做自动领取（unchanged=True）。
+    - 全部批次完成后才把 snapshot 写入 ``_sync_status.json`` 作为「已完成版本」。
     """
     import time as _time
 
@@ -3867,71 +4000,148 @@ def _do_ltx_refresh(attempts: int = 2) -> dict:
     from app.services.ltx_remote import LtxAuthError, LtxRateLimitedError
 
     global _ltx_rate_limit_until
-    try:
-        data = _fetch_ltx_catalog_sync(attempts)
-    except LtxRateLimitedError as e:
+
+    def _handle_err(e: Exception) -> None:
+        global _ltx_rate_limit_until
         err = str(e)[:200]
-        _ltx_rate_limit_until = _time.time() + 90
-        ltx_archive.record_sync_result(False, 429, None, None, attempts, err)
-        raise RuntimeError("HTTP 429 %s" % err)
-    except LtxAuthError as e:
-        err = str(e)[:200]
-        ltx_archive.record_sync_result(False, 403, None, None, attempts, err)
-        raise RuntimeError(err)
-    except Exception as e:  # noqa: BLE001
-        err = str(e)[:200]
+        if isinstance(e, LtxRateLimitedError):
+            _ltx_rate_limit_until = _time.time() + 90
+            ltx_archive.record_sync_result(False, 429, None, None, attempts, err)
+            raise RuntimeError("HTTP 429 %s" % err)
+        if isinstance(e, LtxAuthError):
+            ltx_archive.record_sync_result(False, 403, None, None, attempts, err)
+            raise RuntimeError(err)
         ltx_archive.record_sync_result(False, None, None, None, attempts, err)
         raise RuntimeError(err)
 
+    try:
+        fp = _fetch_ltx_fingerprint_sync(attempts)
+    except Exception as e:  # noqa: BLE001
+        _handle_err(e)
+
+    snap = str(fp.get("snapshot") or "")
+    total = int(fp.get("total") or 0)
+    prog = ltx_archive.read_sync_progress()
+    # 2026-12-29：源站目录持续有新片入库（total/snapshot 几分钟就变），
+    # 进行中的批次绝不能因 snapshot 变化而重置回 offset=0，否则永远抓不完还反复 429；
+    # 只有「上一轮已完成且 snapshot 变了」或 force/无进度时才开启新一轮。
+    need_new_round = force or not prog or (
+        bool(prog.get("done")) and prog.get("snapshot") != snap
+    )
+    if need_new_round:
+        prog = {
+            "snapshot": snap, "next_offset": 0, "total": total, "done": False,
+            # 2026-12-29：默认只抓新增（incremental），追平到 ≥80% 已存在番号即停；
+            # 只有显式 full=True 才抓全量 1.4 万条。
+            "mode": ("full" if full else "incremental"),
+            "new_codes": 0,
+            "started_at": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "updated_at": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+        }
+        ltx_archive.write_sync_progress(prog)
+    mode = prog.get("mode") or "incremental"
+    if full:
+        mode = "full"
+
+    if prog.get("done") and not force:
+        meta = ltx_archive.snapshot_meta()
+        st = ltx_archive.record_sync_result(
+            True, 200, meta.get("count") or 0, 0, attempts, "",
+            with_links=None, snapshot=snap,
+        )
+        claimed = _ltx_auto_claim_safe()
+        meta = ltx_archive.snapshot_meta()
+        return {
+            "ok": True, "unchanged": True, "done": True,
+            "count": meta.get("count") or 0, "with_links": None,
+            "claimed": claimed, "saved_at": meta.get("saved_at"),
+            "synced_at": st.get("at"), "covers_started": 0,
+            "subtitles_marked": 0,
+            "lists_synced": {"lists": 0, "items": 0, "skipped": 0},
+            "progress": meta.get("progress"),
+            "dir": str(ltx_archive.archive_dir()),
+        }
+
+    offset = int(prog.get("next_offset") or 0)
+    try:
+        batch = _fetch_ltx_batch_sync(offset, batch_pages, attempts)
+    except Exception as e:  # noqa: BLE001
+        _handle_err(e)
+
     # 2026-12-02：站点顶层 genres 是 223 个题材的中/英/日映射，传入后
     # item.genres 的 ID 会在落库时翻成中文标签（缺映射则跳过，不猜）。
+    batch_items = batch.get("items") or []
+    codes = [str(it.get("code") or "").strip() for it in batch_items if it.get("code")]
+    exist = ltx_archive.existing_codes(codes)
+    known_ratio = (len(exist) / len(set(codes))) if codes else 1.0
+    new_here = max(0, len(set(codes)) - len(exist))
+
     n = ltx_archive.upsert_items(
-        data["items"], data.get("updated_at"), data.get("genres")
+        batch_items, batch.get("updated_at"), batch.get("genres")
     )
-    ltx_archive.save_avatars(data.get("avatars") or {})
-    # 片单快照（容错：失败不影响主快照结果）
     lists_stat = {"lists": 0, "items": 0, "skipped": 0}
-    try:
-        lists_stat = ltx_archive.upsert_remote_lists(data.get("lists") or [])
-    except Exception as e:  # noqa: BLE001
-        logger.warning("[ltx] 片单落库失败（不影响影片库）: %s: %s",
-                       type(e).__name__, str(e)[:160])
-    started = ltx_archive.start_download()
-    # 🔴 2026-12-05 停用：原逻辑把「线上有字幕链接」折算成 jav 库 has_subtitle=1，
-    #    导致影片库封面显示「字幕」徽标，但该片既没有本地 .srt 也不是 -C 中字版
-    #    （用户实测 ATID-657，X:\LTX\... 无字幕文件却显示字幕）。
-    #    现在口径：影片库 has_subtitle 只代表**本地同目录字幕**；线上可下载字幕
-    #    只在「LTX 补全」页展示（ltx.db.ltx_items.subtitle_url）。
-    #    存量脏标记用 POST /jav/ltx/subtitle-rescan 按本地文件重算。
-    subtitles_marked = 0
+    if offset == 0:
+        ltx_archive.save_avatars(batch.get("avatars") or {})
+        # 片单快照（容错：失败不影响主快照结果）
+        try:
+            lists_stat = ltx_archive.upsert_remote_lists(batch.get("lists") or [])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[ltx] 片单落库失败（不影响影片库）: %s: %s",
+                           type(e).__name__, str(e)[:160])
+
+    next_offset = int(batch.get("next_offset") or offset)
+    batch_total = int(batch.get("total") or 0)
+    eff_total = max(total, batch_total) if (total or batch_total) else 0
+    done = bool(batch.get("done")) or (eff_total > 0 and next_offset >= eff_total)
+    if mode != "full":
+        # 增量停止条件：本批 ≥80% 番号本地已有（已追到历史同步区），或达到安全上限 6000 条
+        if (codes and known_ratio >= 0.8) or next_offset >= 6000:
+            done = True
+            if next_offset >= 6000 and codes and known_ratio < 0.8:
+                prog["capped"] = True
+    prog.update({
+        # 完成时才更新为最新 snapshot；进行中保留本轮起始版本，避免被判成新一轮
+        "snapshot": snap if done else (prog.get("snapshot") or snap),
+        "next_offset": next_offset,
+        "total": eff_total or next_offset,
+        "done": bool(done),
+        "mode": mode,
+        "known_ratio": round(known_ratio, 3),
+        "new_codes": int(prog.get("new_codes") or 0) + new_here,
+        "updated_at": _time.strftime("%Y-%m-%dT%H:%M:%S"),
+    })
+    ltx_archive.write_sync_progress(prog)
+
     # 2026-12-29：源站降级响应仍可能 HTTP 200，单看 count 会误判成功；
-    # 记录本次实际带回下载链接的条数，供前端/运维识别「空链接同步」。
-    with_links = sum(1 for it in (data.get("items") or []) if it.get("links"))
+    # 记录本批实际带回下载链接的条数，供前端/运维识别「空链接同步」。
+    with_links = sum(1 for it in (batch.get("items") or []) if it.get("links"))
+    # 只有全部批次完成才把 snapshot 记为「已完成版本」，进行中保留旧值
     st = ltx_archive.record_sync_result(
-        True, 200, n, len(data.get("items") or []), attempts, "",
-        with_links=with_links,
+        True, 200, n, len(batch.get("items") or []), attempts, "",
+        with_links=with_links, snapshot=snap if done else "",
     )
-    # 2026-12-29 源站改版：目录不再返回 link，只给 resources；真实链接须按需 claim。
-    # 快照落库后顺手把当日剩余额度领满，用户点一次「更新快照」即可同时补齐链接；
-    # 额度已用尽时 claim_links_auto 直接跳过，不影响快照成功。
-    claimed = {"ok": True, "count": 0, "skipped": "quota_exhausted"}
-    try:
-        from app.services.ltx_auto_claim import claim_links_auto
-        claimed = claim_links_auto(limit=120)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("[ltx] 同步后自动领取链接失败（不影响快照）: %s: %s",
-                       type(e).__name__, str(e)[:160])
+    started = ltx_archive.start_download() if done else 0
+    claimed = _ltx_auto_claim_safe() if done else {"ok": True, "count": 0, "skipped": "in_progress"}
     meta = ltx_archive.snapshot_meta()
     return {
         "ok": True,
+        "partial": not done,
+        "done": bool(done),
+        "mode": mode,
+        "new_codes": prog.get("new_codes") or 0,
+        "known_ratio": round(known_ratio, 3),
+        "batch_offset": offset,
+        "next_offset": next_offset,
+        "total": eff_total or next_offset,
         "count": n,
         "with_links": with_links,
         "claimed": claimed,
         "saved_at": meta.get("saved_at"),
         "synced_at": st.get("at"),
         "covers_started": started,
-        "subtitles_marked": subtitles_marked,
+        "subtitles_marked": 0,
         "lists_synced": lists_stat,
+        "progress": meta.get("progress"),
         "dir": str(ltx_archive.archive_dir()),
     }
 
@@ -3957,6 +4167,8 @@ def _ltx_lock():
 @router.post("/ltx-snapshot/refresh")
 async def refresh_ltx_snapshot(
     attempts: int = Query(2, ge=1, le=5, description="429/5xx 时的尝试次数（含首次）"),
+    force: bool = Query(False, description="忽略目录指纹与已完成标记，开启新一轮增量同步"),
+    full: bool = Query(False, description="true 时全量同步全库（默认只抓新增）"),
 ):
     """抓取线上 LTX 库 → 写入 SQLite（增量 upsert + 头像映射）→ 后台下载封面/头像。"""
     import asyncio as _asyncio
@@ -3976,7 +4188,7 @@ async def refresh_ltx_snapshot(
     except (_asyncio.TimeoutError, TimeoutError):
         return {"ok": False, "busy": True, "message": "已有刷新任务在执行，请稍候再试"}
     try:
-        return await _asyncio.to_thread(_do_ltx_refresh, attempts)
+        return await _asyncio.to_thread(_do_ltx_refresh, attempts, force, full=full)
     except RuntimeError as e:
         msg = str(e)
         if "429" in msg or "限流" in msg:
@@ -3993,9 +4205,68 @@ async def get_ltx_snapshot_status():
     与 ``/ltx-snapshot`` 的区别：这里**不因无数据返回 404**，
     所以前端能显示「上次同步失败（429）」而不是干等一个空页面。
     """
-    from app.services import ltx_archive
+    from app.services import ltx_archive, ltx_javdb_fill
 
-    return ltx_archive.snapshot_meta()
+    meta = ltx_archive.snapshot_meta()
+    cache = ltx_archive.read_account_cache()
+    meta["checkin"] = cache.get("checkin")
+    meta["account_state"] = cache.get("account")
+    lq = (meta.get("account_state") or {}).get("quota") or {}
+    meta["claim_quota"] = lq if lq.get("day") else (ltx_archive.read_claim_status().get("quota") or {})
+    meta["saved_account"] = ltx_archive.account_info()
+    meta["javdb_fill"] = ltx_javdb_fill.status()
+    meta["claim_priority_hint"] = "优先级：本地拥有率高、缺口小的演员优先（如 105/109 > 99/109 > 69/96）"
+    meta["auto_jobs"] = [
+        "每天 00:03 自动签到（+贡献值，提升等级与每日额度）",
+        "每天 00:06 目录检查，有变化自动开启增量快照（只抓新增）",
+        "每天 00:10 按当日额度自动领取链接（缺口小/本地拥有率高的演员优先）",
+        "JAVDB LTX 补链：手动慢速触发（2.5s/部 + 封禁自动熔断，暂停每日自动跑以防 JAVDB 封号）",
+        "分批进行中每 30s 自动续跑",
+        "每天 6/12/18/23 点 50 分凭证体检（已配账号密码时自动登录）",
+    ]
+    return meta
+
+
+@router.post("/ltx-snapshot/checkin")
+async def manual_ltx_checkin():
+    """手动触发一次每日签到（与每日 00:03 定时任务同一逻辑，已签安全返回）。"""
+    import asyncio as _asyncio
+
+    from app.services import ltx_archive, ltx_auto_claim
+
+    res = await _asyncio.to_thread(ltx_auto_claim.checkin_daily)
+    # 顺带刷新账号状态缓存，前端立即看到最新贡献值/额度
+    await _asyncio.to_thread(ltx_auto_claim.account_info)
+    return {"ok": res.get("ok", False), "result": res, "account_state": ltx_archive.read_account_cache().get("account")}
+
+
+@router.get("/ltx-javdb-fill/status")
+async def get_ltx_javdb_fill_status():
+    """JAVDB LTX 磁力补链进度/结果（不请求外部站点）。"""
+    from app.services import ltx_javdb_fill
+
+    return ltx_javdb_fill.status()
+
+
+@router.post("/ltx-javdb-fill")
+async def trigger_ltx_javdb_fill(request: Request):
+    """手动触发一轮 JAVDB LTX 磁力补链（后台线程运行，立即返回）。
+
+    body 可选：``{"limit": 80}``。优先级与自动领取一致（缺口小/本地拥有率高的演员优先）。
+    """
+    from app.services import ltx_javdb_fill
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        limit = max(1, min(int(body.get("limit") or 40), 2000))
+    except Exception:
+        limit = 40
+    return ltx_javdb_fill.start_background(max_items=limit)
 
 
 @router.get("/ltx/claim-status")
@@ -4028,9 +4299,10 @@ async def claim_ltx_links(request: Request):
     items = body.get("items")
     items = items if isinstance(items, list) and items else None
     try:
-        limit = max(1, min(int(body.get("limit") or 60), 120))
+        # 上限放宽：账号等级提升后每日额度可达 240/480/1920，实际仍受源站 remaining 约束
+        limit = max(1, min(int(body.get("limit") or 120), 2000))
     except (TypeError, ValueError):
-        limit = 60
+        limit = 120
 
     try:
         res = await _asyncio.to_thread(
@@ -4055,7 +4327,9 @@ async def get_ltx_credential():
     """当前同步凭证状态（**不返回凭证值**）：是否配置 / 到期时间 / 剩余天数 / 来源。"""
     from app.services import ltx_archive
 
-    return ltx_archive.credential_info()
+    info = ltx_archive.credential_info()
+    info["account"] = ltx_archive.account_info()
+    return info
 
 
 @router.post("/ltx-snapshot/credential")
@@ -4114,6 +4388,76 @@ async def set_ltx_credential(request: Request):
             out["verify"] = {"ok": False, "detail": str(e)[:200]}
     return out
 
+
+# ---- 2026-12-29 LTX 账号密码与自动登录（重点项目自动化扩展）----------------
+@router.get("/ltx-snapshot/account")
+async def get_ltx_account():
+    """账号配置状态（不返回密码）。"""
+    from app.services import ltx_archive
+
+    return ltx_archive.account_info()
+
+
+@router.post("/ltx-snapshot/account")
+async def set_ltx_account(request: Request):
+    """保存 LTX 账号密码；``login_now: true`` 时保存后立即尝试登录一次。"""
+    import asyncio as _asyncio
+
+    from app.services import ltx_archive, ltx_account
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    try:
+        info = await _asyncio.to_thread(
+            ltx_archive.save_account,
+            body.get("email") or "",
+            body.get("password"),
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    out: dict = {"ok": True, "account": info, "login": None}
+    if body.get("login_now"):
+        res = await _asyncio.to_thread(ltx_account.login_now)
+        out["login"] = res
+        out["account"] = ltx_archive.account_info()
+        out["credential"] = res.get("credential")
+    return out
+
+
+@router.post("/ltx-snapshot/account/login")
+async def login_ltx_account(request: Request):
+    """立即用已保存（或本次传入）的账号密码登录一次。"""
+    import asyncio as _asyncio
+
+    from app.services import ltx_account
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    res = await _asyncio.to_thread(
+        ltx_account.login_now,
+        body.get("email"),
+        body.get("password"),
+        body.get("turnstile_token"),
+    )
+    res["account"] = ltx_account.ltx_archive.account_info()
+    return res
+
+
+@router.delete("/ltx-snapshot/account")
+async def delete_ltx_account():
+    """清除已保存的账号密码（不影响现有 Cookie 凭证）。"""
+    from app.services import ltx_archive
+
+    return ltx_archive.clear_account()
 
 
 @router.get("/ltx-snapshot")
